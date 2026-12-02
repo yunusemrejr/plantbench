@@ -296,20 +296,37 @@ pub(crate) fn svg(chart: &LineChart, width: f64, height: f64) -> String {
             ticks.into_iter().map(|v| (v, fmt_tick(v, step))).collect()
         }
     };
+    // A label that would run into the one before it is left out; its grid
+    // line stays. A first tick that carries the date is wide on a phone.
+    let mut last_right = f64::NEG_INFINITY;
     for (v, label) in xt {
         if v < xmin || v > xmax {
             continue;
         }
         let x = xs.at(v);
         let half = label.chars().count() as f64 * 3.5;
-        let anchor = if x - half < 2.0 {
-            "start"
+        let (anchor, label_left, label_right) = if x - half < 2.0 {
+            ("start", x, x + 2.0 * half)
         } else if x + half > width - 2.0 {
-            "end"
+            ("end", x - 2.0 * half, x)
         } else {
-            "middle"
+            ("middle", x - half, x + half)
         };
-        let _=write!(out,"<line x1=\"{x:.1}\" x2=\"{x:.1}\" y1=\"{top}\" y2=\"{bottom}\" stroke=\"{}\"/><text x=\"{x:.1}\" y=\"{}\" text-anchor=\"{anchor}\">{}</text>",theme::GRID,bottom+16.0,esc(&label));
+        let _ = write!(
+            out,
+            "<line x1=\"{x:.1}\" x2=\"{x:.1}\" y1=\"{top}\" y2=\"{bottom}\" stroke=\"{}\"/>",
+            theme::GRID
+        );
+        if label_left < last_right + 6.0 {
+            continue;
+        }
+        last_right = label_right;
+        let _ = write!(
+            out,
+            "<text x=\"{x:.1}\" y=\"{}\" text-anchor=\"{anchor}\">{}</text>",
+            bottom + 16.0,
+            esc(&label)
+        );
     }
     let _ = write!(
         out,
