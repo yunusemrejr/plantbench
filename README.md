@@ -27,7 +27,7 @@ Each tool answers one question from a file you already have, such as "which meas
 
 ```toml
 [dependencies]
-plantbench = { git = "https://github.com/yunusemrejr/plantbench", tag = "v0.1.0" }
+plantbench = { git = "https://github.com/yunusemrejr/plantbench", tag = "v0.1.1" }
 ```
 
 ```rust

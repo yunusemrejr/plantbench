@@ -694,7 +694,9 @@ mod tests {
         assert_eq!(result, Some(file));
     }
 
-    #[cfg(unix)]
+    // macOS file systems refuse names that are not valid UTF-8, so the sample
+    // file can only be made on Linux.
+    #[cfg(target_os = "linux")]
     #[test]
     fn prompt_preserves_non_utf8_file_names() {
         use std::ffi::OsString;
