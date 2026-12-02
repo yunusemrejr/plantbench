@@ -1,0 +1,18 @@
+[package]
+name = "plantbench"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "MIT"
+authors = ["Yunus Emre Vurgun", "Fable 5.2"]
+description = "Shared foundation of the plantbench tools: plant CSV ingestion, numerics kernels in C and C++, and self-contained HTML reports."
+repository = "https://github.com/yunusemrejr/plantbench"
+links = "plantbench"
+build = "build.rs"
+
+[dependencies]
+csv = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+
+[build-dependencies]
+cc = "1"

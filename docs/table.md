@@ -1,0 +1,170 @@
+# plantbench::table
+
+Reads the files plants really produce (historian exports, logger dumps,
+spreadsheets saved as CSV) into numbers a tool can trust. Everything is in
+`plantbench::table`. No function panics on bad input: a file that cannot be
+used gives a `TableError`; a file that can be used with repairs gives a
+`Table` whose `notes` say what was repaired.
+
+## The two readers
+
+| Function | Use it when |
+| --- | --- |
+| `read_raw(path, &RawOptions) -> Result<Raw, TableError>` | you need the cells as text: tag lists, event logs, anything that is not a time series |
+| `read_series(path, &SeriesOptions) -> Result<Table, TableError>` | the file is signals over time, which is what most tools need |
+
+```rust
+use plantbench::table::{read_series, SeriesOptions};
+
+let table = read_series("export.csv", &SeriesOptions::default())?;
+println!("{} points, step {:?} s", table.len(), table.median_step());
+for s in &table.series {
+    println!("{} [{}]: first value {}", s.name, s.unit, s.values[0]);
+}
+for note in &table.notes {
+    println!("note: {note}");
+}
+# Ok::<(), plantbench::table::TableError>(())
+```
+
+### What `read_raw` detects
+
+* Encoding: UTF-8, UTF-8 with BOM, UTF-16 LE and BE (with or without a BOM),
+  otherwise Windows-1252. Binary files (NUL bytes) are refused.
+* Delimiter: comma, semicolon, tab or pipe, whichever splits the most lines
+  into the same number of fields.
+* Header: junk lines above the table (titles, "exported on...", blank lines)
+  are skipped and listed in `notes`. The header is the first line with the
+  field count that most lines share.
+* Decimal mark: comma or dot, from the data (`71,5` against `71.5`).
+* Rows with too few or too many fields are padded or cut and noted; blank
+  lines and lines of only delimiters are ignored. `row_lines[i]` is the line
+  of file that row `i` came from.
+
+`Raw` has `headers: Vec<String>`, `rows: Vec<Vec<String>>`, `row_lines`,
+`delimiter`, `encoding`, `decimal` and `notes: Vec<String>`. A header-only
+file is a `Raw` with no rows. Repeated header names get ` (2)` appended.
+
+`RawOptions` (all default to "detect"): `skip_rows`, `delimiter`, `encoding`,
+`decimal`.
+
+### What `read_series` returns
+
+```text
+Table { time: Vec<f64>,          // Unix seconds, ascending, no repeats
+        series: Vec<Series>,     // Series { name, unit, values }
+        notes: Vec<String> }
+```
+
+* `values[i]` belongs to `time[i]`. `NaN` means "no usable value there":
+  an empty cell, `NA`, `null`, text that is not a number, or a bad-quality
+  reading. Never replace it with 0.
+* `name` drops a trailing `[unit]` or `(unit)`: the header `Flow (m3/h)` is
+  the signal `Flow` with unit `m3/h`. The unit is empty when unknown.
+* A time of day with no zone is taken as UTC, so nothing is shifted. A time
+  axis of elapsed seconds starts near 0 instead of near 1.7 billion, and a
+  note says so.
+
+**Layouts.** Wide: one time column, one column per signal. Long: one row per
+reading with a tag column (`tag`, `name`, `signal`, `variable`, `point`...) and
+a value column (`value`, `reading`, `wert`...); a `unit` column is used for
+units. Both come out the same way, with `NaN` where a signal has no reading
+at a time. Set `tag_column` and `value_column` together to force the long
+layout.
+
+**Time column.** Found by content: the column in which at least half the
+cells are timestamps, or a column of plain numbers named like a time. Force
+it with `time_column`, or join two columns with `date_column` plus
+`time_of_day_column` (`05.03.2024` and `08:00:00`; found automatically for
+columns named Date and Time).
+
+| Written as | Example |
+| --- | --- |
+| ISO 8601 | `2024-03-05T08:00:00Z`, `2024-03-05 08:00:00.5+03:00`, `2024-03-05` |
+| Day.month.year | `05.03.2024 08:00:00` |
+| Year/month/day | `2024/03/05 08:00:00` |
+| Day/month or month/day | `25/03/2024`, `03/25/2024`, `05-03-24` |
+| 12-hour clock | `03/25/2024 08:00:00 AM` |
+| Unix seconds, milliseconds | `1709625600`, `1709625600000` |
+| Excel serial days | `45356.3333` |
+| Elapsed seconds | `0`, `10`, `20` |
+
+**Day/month order** is decided per column. One date with a number above 12
+settles the whole column. If every date is ambiguous (`03/04/2024`), the order
+that puts the data closer together in time wins (a plant logs continuously);
+day-first on a tie; a note says which was chosen. Override with
+`SeriesOptions.day_month` (`DayFirst`, `MonthFirst`). `dd.mm.yyyy` is always
+day-first.
+
+**Plain numbers as time** are told apart by their size over the whole column:
+12 or more digits is Unix milliseconds; 1980 to 2100 as seconds is Unix
+seconds; 25 569 to 80 000 is Excel serial days; anything else is elapsed
+seconds.
+
+**Order and repeats.** Rows are sorted by time (stable) and rows with the
+same time keep the last one; both are counted in `notes`. Rows whose time
+cannot be read are skipped and counted.
+
+**Quality column.** `quality_column`, else a column called `quality`,
+`status`, `flag` or `qc`, else `<signal>_quality` for that signal. It is not
+returned as a signal. A reading is bad, and becomes `NaN`, when the quality
+is below 192 (OPC DA: 192 and up is good); a column holding only 0 and 1 is
+read as flags with 1 good; the words good, ok, true and valid are good,
+anything else is bad. The number of blanked values is in `notes`.
+
+**Which columns become signals.** With `columns` empty: every column, except
+the time, quality and key columns, where at least half the values are
+numbers. With `columns` set: exactly those, in that order. A missing column
+name is an error that lists the columns found.
+
+`SeriesOptions`: `raw`, `columns`, `time_column`, `date_column`,
+`time_of_day_column`, `day_month`, `quality_column`, `tag_column`,
+`value_column`.
+
+## `Table` helpers
+
+| Call | Result |
+| --- | --- |
+| `table.len()`, `table.is_empty()` | number of time points |
+| `table.names()` | `vec!["TT101", "FT201"]` |
+| `table.column("tt101")` | `Option<&Series>`, ignoring case and spaces |
+| `table.median_step()` | `Some(60.0)`: median gap in seconds, `None` under two points |
+| `table.slice(t0, t1)` | the points with `t0 <= time < t1`, same notes |
+| `table.resample(30.0)` | even grid from the first time; each step holds the last finite value inside it; an empty step is `NaN`, nothing is interpolated; a step of 0, a negative or `NaN` step, or more than 10 million grid points is a `TableError` |
+
+## Cell readers
+
+| Function | Example |
+| --- | --- |
+| `parse_number(text, comma_decimal) -> Option<f64>` | `parse_number("1.234,5", true) == Some(1234.5)`; `parse_number("1,5", false) == None` (never 15); `NA`, `NaN`, `inf` and text are `None` |
+| `parse_timestamp(text, day_first) -> Option<f64>` | `parse_timestamp("05.03.2024 08:00:00", true) == Some(1709625600.0)`; `day_first` only matters for `03/04/2024`-style dates |
+| `format_timestamp(unix_seconds) -> String` | `format_timestamp(1709625600.0) == "2024-03-05 08:00:00"`; `".250"` is appended only for a fractional second; no zone; `n/a` for NaN or out-of-range values |
+
+`format_timestamp` is the exact inverse of `parse_timestamp` for the ISO form
+(`2026-12-31 23:59:59`, `2028-02-29 00:00:00` and millisecond values round
+trip) and is correct across midnight, month ends and leap years. Use it when
+a tool writes a CSV or labels a time.
+
+## Errors
+
+`TableError { path, line, column, expected, found }` prints as
+`export.csv, line 12, column 3: expected timestamps such as ..., found "abc"`.
+Fields are 0 where there is no place (for example a bad resample step).
+
+| Situation | Result |
+| --- | --- |
+| file missing or unreadable | `TableError`, `expected` is "a readable file" |
+| empty file, binary file, no readable header | `TableError` |
+| header only | `read_raw`: no rows; `read_series`: `TableError` ("at least one data row") |
+| one data row | a `Table` with one point; `median_step()` is `None` |
+| no time column, or no numeric column | `TableError` listing the columns found |
+| damaged rows, bad cells, repeats | repaired, counted in `notes` |
+
+## Not done on purpose
+
+* Quoted fields that contain line breaks are not joined; such a row is
+  skipped and noted.
+* A time zone name in text (`CET`) is not understood; use an ISO offset or
+  convert beforehand.
+* The whole file is read into memory. Files of a few hundred megabytes work;
+  a tool that expects more should cut the file first.

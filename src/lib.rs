@@ -1,0 +1,14 @@
+//! Shared foundation of the plantbench tools.
+//!
+//! * [`table`]  reads plant CSV exports (time series, event logs, tag lists).
+//! * [`num`]    safe wrappers over the C and C++ numerics kernels.
+//! * [`report`] builds self-contained HTML reports with inline SVG charts.
+//! * [`launch`] gives every tool the same double-click and drag-a-file behaviour.
+
+pub mod launch;
+pub mod num;
+pub mod report;
+pub mod table;
+
+/// Credit line shown by every tool (`--version`, report footer).
+pub const CREDIT: &str = "Yunus Emre Vurgun & Fable 5.2";
