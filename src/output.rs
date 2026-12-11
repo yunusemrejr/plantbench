@@ -77,6 +77,33 @@ pub fn check_paths(inputs: &[&Path], outputs: &[&Path]) -> Result<(), String> {
     Ok(())
 }
 
+/// Write a deterministic demo. Reuse a byte-identical sample, refuse an
+/// edited file, and never truncate an existing path (including symlinks).
+pub fn write_sample(path: &Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use std::io::{self, Write};
+    let bytes = bytes.as_ref();
+    match fs::File::create_new(path) {
+        Ok(mut file) => {
+            if let Err(error) = file.write_all(bytes).and_then(|()| file.flush()) {
+                drop(file);
+                let _ = fs::remove_file(path);
+                return Err(error);
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(path)?;
+            if meta.is_file() && meta.len() == bytes.len() as u64 && fs::read(path)? == bytes {
+                Ok(())
+            } else {
+                Err(io::Error::new(ErrorKind::AlreadyExists,
+                    format!("{} already exists and differs from the demo. Choose an empty folder or move the file first.", path.display())))
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,6 +125,13 @@ mod tests {
         check_paths(&[&file], &[&new]).unwrap();
         check_paths(&[], &[&new, &file]).unwrap();
         assert!(!new.exists());
+        write_sample(&new, "demo").unwrap();
+        write_sample(&new, "demo").unwrap();
+        assert_eq!(
+            write_sample(&new, "modified").unwrap_err().kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&new).unwrap(), b"demo");
         fs::remove_dir_all(dir).unwrap();
     }
 }
