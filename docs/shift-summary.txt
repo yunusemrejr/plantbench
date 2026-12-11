@@ -1,0 +1,34 @@
+Pump station 3 · daily report
+plantbench 0.2.0
+Plant: Gökçe water treatment: pump station 3
+Source: Synthetic example
+Period: 1–2 Dec 2026 UTC
+Generated: 2026-12-02 08:00 UTC
+
+Critical: FT-204 has a 10-minute gap. Energy use is above the reference level.
+
+Review checklist (blank copy)
+[ ] Compare the first missing FT-204 reading with the transmitter log.
+[ ] Check energy use against the reference at the same operating load.
+
+01 / Critical / FT-204 stopped reporting at 06:00
+  Duration: 10 min
+  First reading back: 06:10
+Ten consecutive readings are missing. Compare the transmitter log with the historian to see where the gap began. Actual flow during the gap is unknown.
+
+02 / Warning / Energy above normal band
+  Last 30 days: 34 120 kWh
+  Band: 30 000 kWh
+Energy use exceeded the reference by 4,120 kWh. Compare the runtime and output of each area before drawing conclusions.
+
+03 / Note / LT-202 crossed the lower band
+  Low: 1.15 m
+  Lower band: 1.30 m
+The tank level fell below 1.30 m before the outage. Compare the first four hours with the rest of the day to see the repeating pattern.
+
+04 / Normal / Pump 1 runtime within limit
+  Runtime: 22.5 h
+  Limit: 24 h
+Pump 1 stayed inside its daily runtime limit.
+
+See the full HTML report for supporting data and limitations.

@@ -1,27 +1,38 @@
-![plantbench — industrial time series, numerics and offline reports](docs/overview.svg)
-
 # plantbench
 
 **Read a historian export, analyse the signals and write one portable HTML report.** The ten command-line tools below share this Rust library and its C and C++ kernels.
+
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/overview-mobile.svg">
+  <img src="docs/overview.svg" alt="Synthetic demo. A gap in the pump station record runs from 06:00 to 06:10.">
+</picture>
+
+[**Demo HTML**](https://github.com/yunusemrejr/plantbench/raw/refs/heads/main/docs/demo.html) · [Shift summary](docs/shift-summary.txt)
 
 [Find a tool](#the-tools) · [Worked example](#one-recording-two-tools) · [Gallery](#try-the-gallery) · [CSV guide](docs/table.md) · [Numerics](docs/numerics.md) · [Report API](docs/report-api.md) · [Tests](https://github.com/yunusemrejr/plantbench/actions/workflows/ci.yml)
 
 ## The tools
 
-Choose a question to see a reproducible demo. The commands below use the 0.2.0 applications. Each demo generates synthetic data and runs offline.
+Choose a tool for its quick start or open the demo summary to see what it found. Each demo uses synthetic data and runs offline.
 
-| What do you need to know? | Start with | Tool | Output to inspect |
-| --- | --- | --- | --- |
-| How far apart are the clocks? | Two recordings | [clockmend](https://github.com/yunusemrejr/clockmend#quick-start) | Signed time corrections |
-| Which tags carry the same measurement? | Historian CSV | [tagtwins](https://github.com/yunusemrejr/tagtwins#quick-start) | Candidate pairs, conversion and lag |
-| Where are the naming mistakes? | One or two tag lists | [taggrammar](https://github.com/yunusemrejr/taggrammar#quick-start) | Flagged names and proposed mappings |
-| Which signal changed first? | Recording around a shutdown | [tripsleuth](https://github.com/yunusemrejr/tripsleuth#quick-start) | Ranked onset times |
-| Which movement became slower? | PLC event log | [stepdrift](https://github.com/yunusemrejr/stepdrift#quick-start) | Delay change by step |
-| How much time did short stops cost? | Motor current or similar signal | [stopsift](https://github.com/yunusemrejr/stopsift#quick-start) | State timeline and stop durations |
-| Where are messages missing? | PCAP or PCAPNG | [cyclejitter](https://github.com/yunusemrejr/cyclejitter#quick-start) | Counter evidence and timing gaps |
-| How much detail can the archive drop? | Raw samples | [swingtune](https://github.com/yunusemrejr/swingtune#quick-start) | Retained points and reconstruction error |
-| Which settings should we test next? | Previous trial results | [trialscout](https://github.com/yunusemrejr/trialscout#quick-start) | Proposed trials and uncertainty |
-| Can we estimate an unmeasured value? | Historical inputs and target | [fit2st](https://github.com/yunusemrejr/fit2st#quick-start) | Structured Text, C and test vectors |
+### Check the recording
+
+- **[clockmend](https://github.com/yunusemrejr/clockmend#quick-start)** · How far apart are the clocks? Two recordings. [Clock drift](https://github.com/yunusemrejr/clockmend/blob/main/docs/shift-summary.txt)
+- **[tagtwins](https://github.com/yunusemrejr/tagtwins#quick-start)** · Which tags carry the same measurement? Historian CSV. [Five pairs](https://github.com/yunusemrejr/tagtwins/blob/main/docs/shift-summary.txt)
+- **[taggrammar](https://github.com/yunusemrejr/taggrammar#quick-start)** · Where are the naming mistakes? One or two tag lists. [25 flagged names](https://github.com/yunusemrejr/taggrammar/blob/main/docs/shift-summary.txt)
+
+### Investigate a shift
+
+- **[tripsleuth](https://github.com/yunusemrejr/tripsleuth#quick-start)** · Which signal changed first? Recording around a shutdown. [Trip timeline](https://github.com/yunusemrejr/tripsleuth/blob/main/docs/shift-summary.txt)
+- **[stepdrift](https://github.com/yunusemrejr/stepdrift#quick-start)** · Which movement became slower? PLC event log. [Slower steps](https://github.com/yunusemrejr/stepdrift/blob/main/docs/shift-summary.txt)
+- **[stopsift](https://github.com/yunusemrejr/stopsift#quick-start)** · How much time did short stops cost? Motor current or similar signal. [Short stops](https://github.com/yunusemrejr/stopsift/blob/main/docs/shift-summary.txt)
+- **[cyclejitter](https://github.com/yunusemrejr/cyclejitter#quick-start)** · Where are messages missing? PCAP or PCAPNG. [Message loss](https://github.com/yunusemrejr/cyclejitter/blob/main/docs/shift-summary.txt)
+
+### Test a change
+
+- **[swingtune](https://github.com/yunusemrejr/swingtune#quick-start)** · How much detail can the archive drop? Raw samples. [Points kept](https://github.com/yunusemrejr/swingtune/blob/main/docs/shift-summary.txt)
+- **[trialscout](https://github.com/yunusemrejr/trialscout#quick-start)** · Which settings should we test next? Previous trial results. [Scrap estimate](https://github.com/yunusemrejr/trialscout/blob/main/docs/shift-summary.txt)
+- **[fit2st](https://github.com/yunusemrejr/fit2st#quick-start)** · Can we estimate an unmeasured value? Historical inputs and target. [Hold-out error](https://github.com/yunusemrejr/fit2st/blob/main/docs/shift-summary.txt)
 
 ## One recording, two tools
 
@@ -47,14 +58,18 @@ With stable Rust and C/C++ compilers installed, run these commands in the reposi
 cargo run --locked --example gallery -- gallery.html
 ```
 
-Open `gallery.html` locally. It plots a million synthetic readings, including a transmitter outage. Use the index to jump to the tag table or hide charts while scanning findings. Printing restores all charts.
+Open `gallery.html` locally, or save **Demo HTML** above and open it in a browser. No scripts, server or internet connection are needed to read it.
 
-| Start with | Use | Result |
-| --- | --- | --- |
-| Historian, PLC or logger export | [table](docs/table.md) | Aligned columns, units, quality gaps and a record of parsing decisions |
-| Sample arrays | [num](docs/numerics.md) | Robust statistics, trend tests and linear algebra |
-| Findings, charts and tables | [report](docs/report-api.md) | A standalone, script-free report for desktop, phone and paper |
-| Multiple output paths | [output](src/output.rs) | A check for input aliases and colliding destinations before writing |
+1. **Find the outage.** Open **Inspect values** below the FT-204 plot. Of 61 samples, 51 have values and 10 are missing. The blank interval runs from 06:00 until the transmitter returns at 06:10.
+2. **Check the extremes.** Jump to **Time series** using the report index. The tank plot takes a million readings. The inspector uses the series before it is reduced to screen width.
+3. **Take the evidence with you.** Save the tag table as CSV or download the text summary. Mark the review checklist and print with it open to keep your notes on paper.
+
+### Inside the library
+
+- [table](docs/table.md) reads historian, PLC and logger exports. It aligns signals and records units, gaps and parsing decisions.
+- [num](docs/numerics.md) supplies robust statistics, trend tests and linear algebra.
+- [report](docs/report-api.md) renders one HTML file for desktop, phone and print.
+- [output](src/output.rs) checks for input aliases and colliding destinations before writing.
 
 ![A report written with plantbench](docs/report.png)
 
@@ -62,7 +77,7 @@ Open `gallery.html` locally. It plots a million synthetic readings, including a 
 
 ```toml
 [dependencies]
-plantbench = { git = "https://github.com/yunusemrejr/plantbench", rev = "430eb5c1885f5d9644f207ad4e6ef1a368870570" }
+plantbench = { git = "https://github.com/yunusemrejr/plantbench", rev = "a164886512a74ae7686097fa464115fb96f621a7" }
 ```
 
 ```rust
@@ -73,13 +88,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let table = read_series("line3.csv", &SeriesOptions::default())?;
     Report::new("mytool", "0.1.0")
         .title("Check of line3.csv")
+        .check("Compare the signal count with the instrument register.")
         .verdict(Severity::Normal, &format!("{} signals read.", table.series.len()))
         .write(std::path::Path::new("line3.mytool.html"))?;
     Ok(())
 }
 ```
 
-This pins the library revision used by the 0.2.0 tools. Commit your `Cargo.lock` to keep dependency versions reproducible. See [reading files](docs/table.md), [numerics](docs/numerics.md), [building a report](docs/report-api.md). A C or C++ project can use `include/plb_stats.h`, `include/plb_linalg.hpp` and `csrc/plb_stats.c` directly, without Rust.
+This pins the library revision used by the 0.3.0 tools. Commit your `Cargo.lock` to keep dependency versions reproducible. See [reading files](docs/table.md), [numerics](docs/numerics.md), [building a report](docs/report-api.md). A C or C++ project can use `include/plb_stats.h`, `include/plb_linalg.hpp` and `csrc/plb_stats.c` directly, without Rust.
 
 ## Build and test
 
