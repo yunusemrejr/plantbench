@@ -1,12 +1,27 @@
+![plantbench — industrial time series, numerics and offline reports](docs/overview.svg)
+
 # plantbench
 
-The shared library behind ten small tools for people who work with machines and plants.
+**Read a historian export, analyse the signals and write one portable HTML report.** The ten command-line tools below share this Rust library and its C and C++ kernels.
 
-Each tool answers one question from a file you already have, such as "which measurement went wrong first?" or "which step of this machine is getting slower?". They all need the same three things, and those live here:
+[Try the gallery](#try-the-gallery) · [Find a tool](#the-tools) · [CSV guide](docs/table.md) · [Numerics](docs/numerics.md) · [Report API](docs/report-api.md) · [Tests](https://github.com/yunusemrejr/plantbench/actions/workflows/ci.yml)
 
-- **A reader for plant data files.** CSV exports from historians, PLCs and data loggers come in every shape: commas or semicolons, decimal commas, a dozen date formats, UTF-16, junk lines above the header, one column per signal or one row per reading. `plantbench::table` works the shape out and tells you what it assumed.
-- **Numerics in C and C++.** Robust statistics, trend tests, clustering and small linear algebra, written so the same code can run on a gateway or a controller. No allocation in the C part, and every routine is tested against known answers under memory-safety checkers.
-- **A report page.** `plantbench::report` writes one self-contained HTML file with charts drawn as inline SVG. It opens on a plant PC with no internet, prints on A4 and reads on a phone. Colour is kept for what is abnormal, as on a well-designed control-room screen.
+## Try the gallery
+
+With stable Rust and C/C++ compilers installed, run these commands in the repository root.
+
+```sh
+cargo run --locked --example gallery -- gallery.html
+```
+
+Open `gallery.html` locally. It plots a million synthetic readings, including a transmitter outage. Use the index to jump to the tag table or hide charts while scanning findings. Printing restores all charts.
+
+| Start with | Use | Result |
+| --- | --- | --- |
+| Historian, PLC or logger export | [table](docs/table.md) | Aligned columns, units, quality gaps and a record of parsing decisions |
+| Sample arrays | [num](docs/numerics.md) | Robust statistics, trend tests and linear algebra |
+| Findings, charts and tables | [report](docs/report-api.md) | A standalone, script-free report for desktop, phone and paper |
+| Multiple output paths | [output](src/output.rs) | A check for input aliases and colliding destinations before writing |
 
 ![A report written with plantbench](docs/report.png)
 
@@ -27,28 +42,30 @@ Each tool answers one question from a file you already have, such as "which meas
 
 ```toml
 [dependencies]
-plantbench = { git = "https://github.com/yunusemrejr/plantbench", tag = "v0.1.1" }
+plantbench = { git = "https://github.com/yunusemrejr/plantbench", branch = "main" }
 ```
 
 ```rust
 use plantbench::report::{Report, Severity};
 use plantbench::table::{read_series, SeriesOptions};
 
-let table = read_series("line3.csv", &SeriesOptions::default())?;
-Report::new("mytool", "0.1.0")
-    .title("Check of line3.csv")
-    .verdict(Severity::Normal, &format!("{} signals read.", table.series.len()))
-    .write(std::path::Path::new("line3.mytool.html"))?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let table = read_series("line3.csv", &SeriesOptions::default())?;
+    Report::new("mytool", "0.1.0")
+        .title("Check of line3.csv")
+        .verdict(Severity::Normal, &format!("{} signals read.", table.series.len()))
+        .write(std::path::Path::new("line3.mytool.html"))?;
+    Ok(())
+}
 ```
 
-The guides are short: [reading files](docs/table.md), [numerics](docs/numerics.md), [building a report](docs/report-api.md). A C or C++ project can use `include/plb_stats.h`, `include/plb_linalg.hpp` and `csrc/plb_stats.c` directly, without Rust.
+Commit your Cargo.lock to keep the exact revision. See [reading files](docs/table.md), [numerics](docs/numerics.md), [building a report](docs/report-api.md). A C or C++ project can use `include/plb_stats.h`, `include/plb_linalg.hpp` and `csrc/plb_stats.c` directly, without Rust.
 
 ## Build and test
 
 ```sh
-cargo test
+cargo test --locked
 bash ci/sanitize.sh        # C and C++ kernels under AddressSanitizer and UBSan (needs clang)
-cargo run --example gallery -- gallery.html
 ```
 
 It builds with stable Rust and a C/C++ compiler on Linux, macOS and Windows, on Intel and ARM.

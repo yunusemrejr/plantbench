@@ -118,12 +118,13 @@ impl Table {
         if gaps.is_empty() {
             return None;
         }
-        gaps.sort_by(f64::total_cmp);
         let n = gaps.len();
+        let (lower, middle, _) = gaps.select_nth_unstable_by(n / 2, f64::total_cmp);
         Some(if n % 2 == 1 {
-            gaps[n / 2]
+            *middle
         } else {
-            (gaps[n / 2 - 1] + gaps[n / 2]) / 2.0
+            let left = *lower.iter().max_by(|a, b| a.total_cmp(b))?;
+            left + (*middle - left) / 2.0
         })
     }
 
@@ -144,8 +145,11 @@ impl Table {
         let (Some(&t0), Some(&t1)) = (self.time.first(), self.time.last()) else {
             return Ok(self.clone());
         };
-        let points = ((t1 - t0) / step).floor() + 1.0;
-        if points.is_nan() || points > MAX_GRID_POINTS {
+        // Count and assign slots with the same tolerance. 0.3 / 0.1
+        // rounds just below 3 and otherwise collapses the last two readings.
+        let index = |t: f64| ((t - t0) / step + 1e-9).floor();
+        let points = index(t1) + 1.0;
+        if !(1.0..=MAX_GRID_POINTS).contains(&points) {
             return Err(TableError::new(
                 "",
                 0,
@@ -155,7 +159,7 @@ impl Table {
             ));
         }
         let n = points as usize;
-        let slot = |t: f64| (((t - t0) / step + 1e-9).floor().max(0.0) as usize).min(n - 1);
+        let slot = |t: f64| (index(t) as usize).min(n - 1);
         let series = self
             .series
             .iter()
@@ -186,18 +190,22 @@ impl Table {
 
     /// The part of the table with `t0 <= time < t1`.
     pub fn slice(&self, t0: f64, t1: f64) -> Table {
-        let keep: Vec<usize> = (0..self.time.len())
-            .filter(|&i| self.time[i] >= t0 && self.time[i] < t1)
-            .collect();
+        let start = self.time.partition_point(|&t| t < t0);
+        let end = if t1 > t0 {
+            self.time.partition_point(|&t| t < t1)
+        } else {
+            start
+        };
+        let keep = start..end;
         Table {
-            time: keep.iter().map(|&i| self.time[i]).collect(),
+            time: self.time[keep.clone()].to_vec(),
             series: self
                 .series
                 .iter()
                 .map(|s| Series {
                     name: s.name.clone(),
                     unit: s.unit.clone(),
-                    values: keep.iter().map(|&i| s.values[i]).collect(),
+                    values: s.values[keep.clone()].to_vec(),
                 })
                 .collect(),
             notes: self.notes.clone(),
@@ -835,7 +843,7 @@ fn build_long(
             "none",
         ));
     }
-    let skipped = times.len() - times.iter().flatten().filter(|t| t.is_finite()).count();
+    let skipped = times.len() - axis.len();
     if skipped > 0 {
         notes.add(format!(
             "{skipped} of {} rows skipped: no readable time",
@@ -848,6 +856,8 @@ fn build_long(
     axis.sort_by(f64::total_cmp);
     axis.dedup();
 
+    // Keys borrow the CSV cells. The vector preserves first-seen order.
+    let mut indices = std::collections::HashMap::new();
     let mut series: Vec<Series> = Vec::new();
     let mut seen: Vec<Vec<bool>> = Vec::new();
     let mut tallies: Vec<Tally> = Vec::new();
@@ -860,7 +870,7 @@ fn build_long(
         if name.is_empty() {
             continue;
         }
-        let k = match series.iter().position(|s| s.name == name) {
+        let k = match indices.get(name).copied() {
             Some(k) => k,
             None => {
                 series.push(Series {
@@ -870,6 +880,7 @@ fn build_long(
                 });
                 seen.push(vec![false; axis.len()]);
                 tallies.push(Tally::default());
+                indices.insert(name, series.len() - 1);
                 series.len() - 1
             }
         };
@@ -939,6 +950,18 @@ mod tests {
 
     fn read(text: &str) -> Result<Table> {
         read_series_bytes(text.as_bytes(), &SeriesOptions::default())
+    }
+
+    #[test]
+    fn fractional_grid_preserves_endpoint_and_slicing_is_half_open() {
+        let t = read("time,a\n0,1\n0.1,2\n0.2,3\n0.3,4\n").unwrap();
+        let even = t.resample(0.1).unwrap();
+        assert_eq!(even.series[0].values, [1., 2., 3., 4.]);
+        assert_eq!(t.slice(0.1, 0.3).series[0].values, [2., 3.]);
+        assert!(t.slice(0.2, 0.1).is_empty());
+        assert!(t.slice(f64::NAN, 1.).is_empty());
+        let t = read("time,a\n0,1\n8,2\n9,3\n12,4\n17,5\n").unwrap();
+        assert_eq!(t.median_step(), Some(4.));
     }
 
     #[test]

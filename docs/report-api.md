@@ -174,3 +174,9 @@ let report = Report::new("flow-check", "0.1.0")
 - `pub fn finish(mut self) -> [u8; 32]` (`Sha256::finish`) — finish a streaming hash and return digest bytes.
 - `pub fn finish_hex(self) -> String` (`Sha256::finish_hex`) — finish a streaming hash and return lowercase hexadecimal.
 - `pub fn digest(data: &[u8]) -> [u8; 32]` (`Sha256::digest`) — hash an in-memory byte slice.
+
+## Navigating a long report
+
+The index links to each section by position, so headings can contain punctuation or repeat. When a finding has a chart, **Hide charts in findings** switches to a text view for review. Printing includes those charts even when they are hidden on screen. On narrow screens every value is paired with its column heading.
+
+Call `plantbench::output::check_paths(&[input], &[html, csv])?` before writing a set of results. It rejects input/output aliases, duplicate destinations and non-regular targets. Use `create_new` for outputs that must never replace earlier results.

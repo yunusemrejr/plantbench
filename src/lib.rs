@@ -7,6 +7,7 @@
 
 pub mod launch;
 pub mod num;
+pub mod output;
 pub mod report;
 pub mod table;
 

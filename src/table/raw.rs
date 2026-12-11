@@ -222,8 +222,10 @@ pub(crate) fn raw_from_bytes(label: &str, bytes: &[u8], opts: &RawOptions) -> Re
     }
     let text = decode(bytes, encoding);
 
+    // Legacy loggers sometimes use bare CR. Keep physical row numbers for CRLF.
+    let eol = if text.contains('\n') { '\n' } else { '\r' };
     let lines: Vec<(usize, &str)> = text
-        .split('\n')
+        .split(eol)
         .enumerate()
         .map(|(i, l)| (i + 1, l.trim_end_matches('\r')))
         .filter(|(n, l)| *n > opts.skip_rows && !l.trim().is_empty())
@@ -238,7 +240,23 @@ pub(crate) fn raw_from_bytes(label: &str, bytes: &[u8], opts: &RawOptions) -> Re
         ));
     }
 
-    let delimiter = opts.delimiter.unwrap_or_else(|| {
+    // Excel can put a delimiter directive before the actual header. Never
+    // infer it from data rows, and let explicit caller options take priority.
+    let directive = lines.first().and_then(|(_, line)| {
+        let (key, value) = line.split_once('=')?;
+        if !key.trim().eq_ignore_ascii_case("sep") {
+            return None;
+        }
+        match value {
+            "," => Some(Delimiter::Comma),
+            ";" => Some(Delimiter::Semicolon),
+            "\t" => Some(Delimiter::Tab),
+            "|" => Some(Delimiter::Pipe),
+            _ => None,
+        }
+    });
+    let lines = &lines[usize::from(directive.is_some())..];
+    let delimiter = opts.delimiter.or(directive).unwrap_or_else(|| {
         let sample: Vec<&str> = lines.iter().take(50).map(|(_, l)| *l).collect();
         sniff_delimiter(&sample)
     });
@@ -249,6 +267,15 @@ pub(crate) fn raw_from_bytes(label: &str, bytes: &[u8], opts: &RawOptions) -> Re
         .filter(|(_, _, f)| f.as_ref().is_none_or(|f| f.iter().any(|c| !c.is_empty())))
         .collect();
 
+    if parsed.is_empty() {
+        return Err(TableError::new(
+            label,
+            1,
+            1,
+            "a header line",
+            "only empty cells",
+        ));
+    }
     let header_idx = find_header(&parsed).ok_or_else(|| {
         let (n, l, _) = &parsed[0];
         TableError::new(
@@ -264,14 +291,15 @@ pub(crate) fn raw_from_bytes(label: &str, bytes: &[u8], opts: &RawOptions) -> Re
     for (n, l, _) in &parsed[..header_idx] {
         notes.add(format!("line {n}: skipped above the header: {}", clip(l)));
     }
-    let (header_line, _, header_fields) = &parsed[header_idx];
-    let headers = clean_headers(header_fields.clone().unwrap_or_default());
+    let mut records = parsed.into_iter().skip(header_idx);
+    let (header_line, _, header_fields) = records.next().expect("header index was selected");
+    let headers = clean_headers(header_fields.unwrap_or_default());
     let width = headers.len();
 
-    let mut rows = Vec::new();
-    let mut row_lines = Vec::new();
-    for (n, l, fields) in &parsed[header_idx + 1..] {
-        let Some(mut fields) = fields.clone() else {
+    let mut rows = Vec::with_capacity(records.len());
+    let mut row_lines = Vec::with_capacity(records.len());
+    for (n, l, fields) in records {
+        let Some(mut fields) = fields else {
             notes.add(format!(
                 "line {n}: skipped, a quoted value is not closed: {}",
                 clip(l)
@@ -295,7 +323,7 @@ pub(crate) fn raw_from_bytes(label: &str, bytes: &[u8], opts: &RawOptions) -> Re
             fields.resize(width, String::new());
         }
         rows.push(fields);
-        row_lines.push(*n);
+        row_lines.push(n);
     }
 
     let decimal = opts
@@ -333,6 +361,8 @@ fn find_header(parsed: &[(usize, &str, Option<Vec<String>>)]) -> Option<usize> {
 }
 
 fn clean_headers(fields: Vec<String>) -> Vec<String> {
+    // Reserve explicit names so an added suffix never hides a real signal.
+    let mut used: std::collections::BTreeSet<_> = fields.iter().map(|s| s.to_lowercase()).collect();
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     let mut out = Vec::with_capacity(fields.len());
     for (i, name) in fields.into_iter().enumerate() {
@@ -343,11 +373,19 @@ fn clean_headers(fields: Vec<String>) -> Vec<String> {
         };
         let count = seen.entry(base.to_lowercase()).or_insert(0);
         *count += 1;
-        out.push(if *count == 1 {
-            base
+        if *count == 1 {
+            used.insert(base.to_lowercase());
+            out.push(base);
         } else {
-            format!("{base} ({count})")
-        });
+            loop {
+                let candidate = format!("{base} ({count})");
+                if used.insert(candidate.to_lowercase()) {
+                    out.push(candidate);
+                    break;
+                }
+                *count += 1;
+            }
+        }
     }
     out
 }
@@ -713,6 +751,21 @@ mod tests {
         );
         assert!(split_record(r#"a,"open"#, ',').is_none());
         assert!(split_record(r#""a"b,c"#, ',').is_none());
+    }
+
+    #[test]
+    fn excel_directive_cr_and_empty_record_regressions() {
+        let data = raw("SEP=;\rtime;flow\r0;1,25\r1;2,5\r").unwrap();
+        assert_eq!(data.headers, ["time", "flow"]);
+        assert_eq!(data.row_lines, [3, 4]);
+        assert_eq!(data.decimal, Decimal::Comma);
+        for input in [",,,\n,,", "sep=;", "sep=;\n;;;\n", "\"\",\"\""] {
+            assert!(raw(input).is_err(), "{input}");
+        }
+        assert_eq!(
+            raw("a,A,a (2),a\n").unwrap().headers,
+            ["a", "A (3)", "a (2)", "a (4)"]
+        );
     }
 
     #[test]

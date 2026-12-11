@@ -202,6 +202,8 @@ pub fn should_open_browser(no_open: bool) -> bool {
 /// browser exits. A failure (for example `xdg-open` missing on a bare server)
 /// is returned so the caller can print the report path and keep the result.
 pub fn open_in_browser(target: &Path) -> io::Result<()> {
+    // Shell launchers treat relative names starting with "-" as switches.
+    let target = std::path::absolute(target)?;
     #[cfg(target_os = "windows")]
     let mut command = {
         let mut command = Command::new("rundll32");
@@ -219,8 +221,14 @@ pub fn open_in_browser(target: &Path) -> io::Result<()> {
 
     #[cfg(all(unix, not(target_os = "macos")))]
     let mut command = {
-        let mut command = Command::new("xdg-open");
-        command.arg(target);
+        // A minimal Linux desktop can have GIO but no xdg-utils.
+        match Command::new("xdg-open").arg(&target).spawn() {
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+        let mut command = Command::new("gio");
+        command.arg("open").arg(target);
         command
     };
 

@@ -168,3 +168,7 @@ Fields are 0 where there is no place (for example a bad resample step).
   convert beforehand.
 * The whole file is read into memory. Files of a few hundred megabytes work;
   a tool that expects more should cut the file first.
+
+## Spreadsheet exports
+
+A leading Excel `sep=` directive can select a semicolon, comma, tab or pipe. Explicit delimiter options still win. The reader accepts LF, CRLF and CR-only files, preserves physical line numbers and returns a diagnostic for files made entirely of blank cells. If a duplicate heading needs a suffix, the reader skips suffixes already used by real columns.
