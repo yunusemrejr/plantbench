@@ -4,10 +4,29 @@ The report module produces one self-contained HTML file with inline SVG, no Java
 
 ## Reading and sharing a report
 
-The index links to the findings and report sections inside the file. On small
-screens, table rows show column labels next to the values. With charts in the
-findings, **Hide charts in findings** lets you scan the text and numbers.
-Printing restores the charts. No network connection is needed to read a report.
+Open **Report index** to jump to a section. Each finding has its own link
+(`#finding-1`, `#finding-2`, …) in severity order. **Hide charts in findings**
+keeps the evidence text visible. Printing restores the charts.
+
+- **Inspect values** under a line or scatter plot shows each series’ extrema,
+  the first coordinates where they occur and counts of valid and missing pairs.
+  It uses the data passed to the chart before display reduction. An application
+  may already have selected a window or reduced its source data. Non-finite
+  and unpaired coordinates count as missing. Times round to milliseconds.
+- **Save summary** downloads a plain-text handover with the input details,
+  verdict, a blank checklist and ranked findings. Check which filenames and
+  signal names it contains before sharing it.
+- **Save table as CSV** exports a nonempty section table as displayed, including
+  its rounding and any row limit. It uses UTF-8 with a BOM, quotes text, and
+  prefixes formula-like text with an apostrophe. For raw precision or the
+  entire input, use the tool’s own export.
+- Downloads are embedded in the file. A link is omitted if its unencoded
+  payload exceeds 256 KiB. The full report remains readable offline.
+
+Add a task with `.check("Compare FT-204 with the transmitter log.")`. Marks
+are local to the open page. Leave **Review checklist** expanded when printing
+to keep the checked state on paper. When migrating a `Report` struct literal
+from 0.1, initialise `checks` with `Vec::new()` or use `Report::new`.
 
 ## Checking output paths
 

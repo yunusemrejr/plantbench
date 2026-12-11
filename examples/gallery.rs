@@ -286,6 +286,8 @@ fn main() -> std::io::Result<()> {
         .meta("Source", "Synthetic example")
         .meta("Period", "1–2 Dec 2026 UTC")
         .meta("Generated", "2026-12-02 08:00 UTC")
+        .check("Compare the first missing FT-204 reading with the transmitter log.")
+        .check("Check energy use against the reference at the same operating load.")
         .verdict(
             Severity::Critical,
             "FT-204 has a 10-minute gap. Energy use is above the reference level.",

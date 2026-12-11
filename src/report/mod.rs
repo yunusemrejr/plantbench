@@ -7,6 +7,8 @@
 
 mod axis;
 mod charts;
+mod downloads;
+mod inspection;
 mod line;
 mod page;
 pub mod theme;
@@ -34,6 +36,8 @@ pub struct Report {
     pub verdict: Option<(Severity, String)>,
     pub findings: Vec<Finding>,
     pub sections: Vec<Section>,
+    /// Domain checks for a reviewer. Marks live in the open document only.
+    pub checks: Vec<String>,
     /// Terms explained for a reader new to the subject.
     pub glossary: Vec<(String, String)>,
 }
@@ -64,6 +68,10 @@ impl Report {
     }
     pub fn section(mut self, section: Section) -> Self {
         self.sections.push(section);
+        self
+    }
+    pub fn check(mut self, task: &str) -> Self {
+        self.checks.push(task.into());
         self
     }
     pub fn glossary(mut self, term: &str, meaning: &str) -> Self {
