@@ -2,6 +2,37 @@
 
 The report module produces one self-contained HTML file with inline SVG, no JavaScript, and all strings escaped. Times on a time axis are seconds since the Unix epoch (naive local time). Non-finite values are drawn as gaps and counted in a note under the chart.
 
+## Reading and sharing a report
+
+The index links to the findings and report sections inside the file. On small
+screens, table rows show column labels next to the values. With charts in the
+findings, **Hide charts in findings** lets you scan the text and numbers.
+Printing restores the charts. No network connection is needed to read a report.
+
+## Checking output paths
+
+Pass the complete set of destinations to `plantbench::output::check_paths`
+before creating the first file. Create destination directories first. This
+example assumes the input already exists.
+
+```rust
+use plantbench::output::check_paths;
+use std::path::Path;
+
+fn check_destinations() -> Result<(), String> {
+    check_paths(
+        &[Path::new("shift.csv")],
+        &[Path::new("shift.html"), Path::new("events.csv")],
+    )
+}
+```
+
+The check rejects input aliases, conflicting outputs, directories and symbolic
+links at an output path. It does not reserve a file. Use `File::create_new`
+when replacing an existing file is unacceptable. For deterministic fixtures,
+`plantbench::output::write_sample` reuses an identical regular file and
+refuses to overwrite an edited one.
+
 ## Minimal report
 
 ```rust

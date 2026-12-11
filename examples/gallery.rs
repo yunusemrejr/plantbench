@@ -91,7 +91,7 @@ fn main() -> std::io::Result<()> {
     });
 
     let bars = Chart::Bars(BarChart {
-        title: "Energy by area: December".into(),
+        title: "Peak energy by area".into(),
         value_label: "kWh".into(),
         bars: vec![
             Bar {
@@ -161,7 +161,7 @@ fn main() -> std::io::Result<()> {
     });
 
     let timeline = Chart::Timeline(StateTimeline {
-        title: "Pump 1 states: December".into(),
+        title: "Pump 1 states".into(),
         x_axis: XAxis::Time,
         rows: vec![TimelineRow {
             label: "Pump 1".into(),
@@ -173,13 +173,13 @@ fn main() -> std::io::Result<()> {
                     emphasis: Severity::Normal,
                 },
                 StateSpan {
-                    x0: trip_end,
-                    x1: t0 + 10.0 * 3600.0,
+                    x0: trip_start,
+                    x1: t0 + 7.5 * 3600.0,
                     state: "Stopped".into(),
                     emphasis: Severity::Warning,
                 },
                 StateSpan {
-                    x0: t0 + 14.0 * 3600.0,
+                    x0: t0 + 7.5 * 3600.0,
                     x1: t1,
                     state: "Running".into(),
                     emphasis: Severity::Normal,
@@ -203,8 +203,8 @@ fn main() -> std::io::Result<()> {
             ],
             vec![
                 Cell::Text("FT-204".into()),
-                Cell::Num(0.0, 1),
-                Cell::Mark(Severity::Critical, "Failed".into()),
+                Cell::Text("No reading".into()),
+                Cell::Mark(Severity::Critical, "Gap".into()),
             ],
             vec![
                 Cell::Text("PT-101".into()),
@@ -215,22 +215,41 @@ fn main() -> std::io::Result<()> {
     });
 
     // Small evidence charts for the findings.
-    let flow_x = vec![t0, trip_start, trip_end, t1];
+    // Zoom in on the ten-minute outage. Missing readings must stay missing,
+    // otherwise a straight line to zero would imply a measured flow drop.
+    let (flow_x, flow_y): (Vec<_>, Vec<_>) = (-25..=35)
+        .map(|minute| {
+            let t = trip_start + f64::from(minute) * 60.0;
+            let flow = if (trip_start..trip_end).contains(&t) {
+                f64::NAN
+            } else {
+                let phase = f64::from(minute) / 3.0;
+                45.0 + 0.8 * phase.sin() + 0.18 * (phase * 4.0).cos()
+            };
+            (t, flow)
+        })
+        .unzip();
     let critical_chart = Chart::Line(LineChart {
-        title: "FT-204 flow".into(),
+        title: "FT-204 flow around the outage".into(),
         y_label: "L/s".into(),
         x_axis: XAxis::Time,
         series: vec![LineSeries {
             name: "Flow".into(),
-            x: flow_x.clone(),
-            y: vec![45.0, 0.0, f64::NAN, 46.0],
+            x: flow_x,
+            y: flow_y,
             step: false,
             emphasis: Severity::Critical,
+        }],
+        spans: vec![Span {
+            x0: trip_start,
+            x1: trip_end,
+            label: "No readings".into(),
+            severity: Severity::Critical,
         }],
         ..Default::default()
     });
     let warning_chart = Chart::Bars(BarChart {
-        title: "December energy".into(),
+        title: "Energy in the last 30 days".into(),
         value_label: "kWh".into(),
         bars: vec![Bar {
             label: "Plant".into(),
@@ -244,8 +263,8 @@ fn main() -> std::io::Result<()> {
         x_axis: XAxis::Time,
         series: vec![LineSeries {
             name: "Level".into(),
-            x: flow_x.clone(),
-            y: vec![1.42, 1.38, 1.40, 1.44],
+            x: vec![t0, t0 + 3600.0, t0 + 7200.0, t0 + 10800.0, t0 + 14400.0],
+            y: vec![1.50, 1.85, 1.50, 1.15, 1.50],
             step: false,
             emphasis: Severity::Note,
         }],
@@ -261,40 +280,39 @@ fn main() -> std::io::Result<()> {
         }],
     });
 
-    let mut report = Report::new("Gallery", "1.0")
-        .title("Daily report: pump station 3")
+    let mut report = Report::new("plantbench", env!("CARGO_PKG_VERSION"))
+        .title("Pump station 3 · daily report")
         .meta("Plant", "Gökçe water treatment: pump station 3")
-        .meta("Input file", "dec-2026.csv")
-        .meta("Period", "2026-12-01 to 2026-12-02")
+        .meta("Source", "Synthetic example")
+        .meta("Period", "1–2 Dec 2026 UTC")
         .meta("Generated", "2026-12-02 08:00 UTC")
-        .meta("SHA-256", "0123456789abcdef")
         .verdict(
-            Severity::Warning,
-            "December energy is above the normal band.",
+            Severity::Critical,
+            "FT-204 has a 10-minute gap. Energy use is above the reference level.",
         );
 
     report = report
         .finding(Finding {
             severity: Severity::Critical,
-            title: "FT-204 failed at 06:00".into(),
-            facts: vec![("Duration".into(), "10 min".into()), ("Flow at trip".into(), "45 L/s".into())],
-            meaning: "The flow transmitter went offline, so the tank ran on its last setpoint. Check the sensor and its wiring before restarting the pump."
+            title: "FT-204 stopped reporting at 06:00".into(),
+            facts: vec![("Duration".into(), "10 min".into()), ("First reading back".into(), "06:10".into())],
+            meaning: "Ten consecutive readings are missing. Compare the transmitter log with the historian to see where the gap began. Actual flow during the gap is unknown."
                 .into(),
             charts: vec![critical_chart],
         })
         .finding(Finding {
             severity: Severity::Warning,
             title: "Energy above normal band".into(),
-            facts: vec![("December".into(), "34 120 kWh".into()), ("Band".into(), "30 000 kWh".into())],
-            meaning: "Forward osmosis ran longer than usual after the trip. Investigate the extended cycle in Area A."
+            facts: vec![("Last 30 days".into(), "34 120 kWh".into()), ("Band".into(), "30 000 kWh".into())],
+            meaning: "Energy use exceeded the reference by 4,120 kWh. Compare the runtime and output of each area before drawing conclusions."
                 .into(),
             charts: vec![warning_chart],
         })
         .finding(Finding {
             severity: Severity::Note,
-            title: "LT-202 level drifted low".into(),
-            facts: vec![("Low".into(), "1.38 m".into()), ("Normal".into(), "1.50 m".into())],
-            meaning: "The level sat below the normal band during the stopped span. Top up on the next shift."
+            title: "LT-202 crossed the lower band".into(),
+            facts: vec![("Low".into(), "1.15 m".into()), ("Lower band".into(), "1.30 m".into())],
+            meaning: "The tank level fell below 1.30 m before the outage. Compare the first four hours with the rest of the day to see the repeating pattern."
                 .into(),
             charts: vec![note_chart],
         })

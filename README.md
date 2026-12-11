@@ -4,7 +4,40 @@
 
 **Read a historian export, analyse the signals and write one portable HTML report.** The ten command-line tools below share this Rust library and its C and C++ kernels.
 
-[Try the gallery](#try-the-gallery) · [Find a tool](#the-tools) · [CSV guide](docs/table.md) · [Numerics](docs/numerics.md) · [Report API](docs/report-api.md) · [Tests](https://github.com/yunusemrejr/plantbench/actions/workflows/ci.yml)
+[Find a tool](#the-tools) · [Worked example](#one-recording-two-tools) · [Gallery](#try-the-gallery) · [CSV guide](docs/table.md) · [Numerics](docs/numerics.md) · [Report API](docs/report-api.md) · [Tests](https://github.com/yunusemrejr/plantbench/actions/workflows/ci.yml)
+
+## The tools
+
+Choose a question to see a reproducible demo. The commands below use the 0.2.0 applications. Each demo generates synthetic data and runs offline.
+
+| What do you need to know? | Start with | Tool | Output to inspect |
+| --- | --- | --- | --- |
+| How far apart are the clocks? | Two recordings | [clockmend](https://github.com/yunusemrejr/clockmend#quick-start) | Signed time corrections |
+| Which tags carry the same measurement? | Historian CSV | [tagtwins](https://github.com/yunusemrejr/tagtwins#quick-start) | Candidate pairs, conversion and lag |
+| Where are the naming mistakes? | One or two tag lists | [taggrammar](https://github.com/yunusemrejr/taggrammar#quick-start) | Flagged names and proposed mappings |
+| Which signal changed first? | Recording around a shutdown | [tripsleuth](https://github.com/yunusemrejr/tripsleuth#quick-start) | Ranked onset times |
+| Which movement became slower? | PLC event log | [stepdrift](https://github.com/yunusemrejr/stepdrift#quick-start) | Delay change by step |
+| How much time did short stops cost? | Motor current or similar signal | [stopsift](https://github.com/yunusemrejr/stopsift#quick-start) | State timeline and stop durations |
+| Where are messages missing? | PCAP or PCAPNG | [cyclejitter](https://github.com/yunusemrejr/cyclejitter#quick-start) | Counter evidence and timing gaps |
+| How much detail can the archive drop? | Raw samples | [swingtune](https://github.com/yunusemrejr/swingtune#quick-start) | Retained points and reconstruction error |
+| Which settings should we test next? | Previous trial results | [trialscout](https://github.com/yunusemrejr/trialscout#quick-start) | Proposed trials and uncertainty |
+| Can we estimate an unmeasured value? | Historical inputs and target | [fit2st](https://github.com/yunusemrejr/fit2st#quick-start) | Structured Text, C and test vectors |
+
+## One recording, two tools
+
+Try a historian review with no plant connection. With current stable Rust and C/C++ compilers installed, run these commands in order in the same empty directory.
+
+```sh
+cargo install --git https://github.com/yunusemrejr/tagtwins --locked
+cargo install --git https://github.com/yunusemrejr/swingtune --locked
+tagtwins demo --json --twins-only --out report.html
+swingtune tagtwins-demo.csv --tag TI-310.PV --tag TI-310_F.PV --export demo-settings.csv --no-open
+```
+
+1. **Check the pair.** The first analysis returns exit code `1` because it found pairs. Open `report.html` to see how `TI-310.PV` and `TI-310_F.PV` relate. One trace converts degrees Celsius to Fahrenheit.
+2. **Compare compression.** Both traces retain 1,296 of 4,320 samples in the demo. The recommended deviations differ because the units differ. Compare the settings in `demo-settings.csv` with the report’s worst error for each signal.
+
+Verify source addresses and engineering tolerances before acting on either result. Neither command changes the historian.
 
 ## Try the gallery
 
@@ -25,24 +58,11 @@ Open `gallery.html` locally. It plots a million synthetic readings, including a 
 
 ![A report written with plantbench](docs/report.png)
 
-## The tools
-
-- [tripsleuth](https://github.com/yunusemrejr/tripsleuth): after a shutdown, shows which measurements went wrong first.
-- [stepdrift](https://github.com/yunusemrejr/stepdrift): finds the step of a machine cycle that is getting slower.
-- [swingtune](https://github.com/yunusemrejr/swingtune): recommends how much detail a data archive can leave out for each signal.
-- [fit2st](https://github.com/yunusemrejr/fit2st): learns a formula from past data and writes it as controller code.
-- [cyclejitter](https://github.com/yunusemrejr/cyclejitter): checks from a network recording whether devices talk on time.
-- [stopsift](https://github.com/yunusemrejr/stopsift): counts running time, cycles and short stops from one signal.
-- [taggrammar](https://github.com/yunusemrejr/taggrammar): finds misspelt signal names and matches old names to new ones.
-- [trialscout](https://github.com/yunusemrejr/trialscout): suggests the next machine settings to try.
-- [tagtwins](https://github.com/yunusemrejr/tagtwins): finds differently named signals that show the same sensor.
-- [clockmend](https://github.com/yunusemrejr/clockmend): puts two recordings with disagreeing clocks on one clock.
-
 ## Use it in your own tool
 
 ```toml
 [dependencies]
-plantbench = { git = "https://github.com/yunusemrejr/plantbench", branch = "main" }
+plantbench = { git = "https://github.com/yunusemrejr/plantbench", rev = "430eb5c1885f5d9644f207ad4e6ef1a368870570" }
 ```
 
 ```rust
@@ -59,7 +79,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Commit your Cargo.lock to keep the exact revision. See [reading files](docs/table.md), [numerics](docs/numerics.md), [building a report](docs/report-api.md). A C or C++ project can use `include/plb_stats.h`, `include/plb_linalg.hpp` and `csrc/plb_stats.c` directly, without Rust.
+This pins the library revision used by the 0.2.0 tools. Commit your `Cargo.lock` to keep dependency versions reproducible. See [reading files](docs/table.md), [numerics](docs/numerics.md), [building a report](docs/report-api.md). A C or C++ project can use `include/plb_stats.h`, `include/plb_linalg.hpp` and `csrc/plb_stats.c` directly, without Rust.
 
 ## Build and test
 

@@ -32,7 +32,11 @@ for note in &table.notes {
 * Encoding: UTF-8, UTF-8 with BOM, UTF-16 LE and BE (with or without a BOM),
   otherwise Windows-1252. Binary files (NUL bytes) are refused.
 * Delimiter: comma, semicolon, tab or pipe, whichever splits the most lines
-  into the same number of fields.
+  into the same number of fields. A first nonblank line such as `sep=;`
+  supplies an Excel delimiter hint. An explicit `RawOptions.delimiter`
+  takes precedence. The directive is skipped in both cases.
+* Line endings may be LF, CRLF or legacy CR. The reader preserves physical
+  line numbers even when it skips a delimiter directive.
 * Header: junk lines above the table (titles, "exported on...", blank lines)
   are skipped and listed in `notes`. The header is the first line with the
   field count that most lines share.
@@ -43,7 +47,10 @@ for note in &table.notes {
 
 `Raw` has `headers: Vec<String>`, `rows: Vec<Vec<String>>`, `row_lines`,
 `delimiter`, `encoding`, `decimal` and `notes: Vec<String>`. A header-only
-file is a `Raw` with no rows. Repeated header names get ` (2)` appended.
+file is a `Raw` with no rows. Repeated names receive the next free
+suffix, ignoring case and reserving any original suffixed names. For example,
+`a,A,a (2),a` becomes `a,A (3),a (2),a (4)`. An input made entirely of
+empty cells returns a `TableError`.
 
 `RawOptions` (all default to "detect"): `skip_rows`, `delimiter`, `encoding`,
 `decimal`.
