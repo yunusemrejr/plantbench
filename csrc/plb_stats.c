@@ -4,6 +4,8 @@
  *
  * Plain C99: no allocation, no POSIX, no VLAs, deterministic fixed input
  * order, every kernel compiles for a gateway or a firmware-side build.
+ * Do not compile with -ffast-math: the Theil–Sen kernel relies on IEEE
+ * rounding to compare slopes exactly.
  */
 #include "plb_stats.h"
 
@@ -74,6 +76,35 @@ static size_t plb_mul_checked(size_t a, size_t b)
 {
     if (a != 0 && b > SIZE_MAX / a) return SIZE_MAX;
     return a * b;
+}
+
+/* Bottom-up merge sort of a[0..n), ascending, with tmp[0..n) as working
+ * memory. Returns whichever of the two arrays holds the result and adds to
+ * *inversions the number of pairs i < j with a[i] > a[j] in the input. */
+static double *plb_merge_sort(double *a, double *tmp, size_t n,
+                              uint64_t *inversions)
+{
+    double *src = a, *dst = tmp;
+    size_t width;
+    for (width = 1; width < n; width *= 2) { /* n <= SIZE_MAX/8: no overflow */
+        size_t start;
+        double *swap;
+        for (start = 0; start < n; start += 2 * width) {
+            size_t mid = (width < n - start) ? start + width : n;
+            size_t end = (width < n - mid) ? mid + width : n;
+            size_t i = start, j = mid, k;
+            for (k = start; k < end; ++k) {
+                if (i < mid && (j >= end || src[i] <= src[j])) {
+                    dst[k] = src[i++];
+                } else {
+                    *inversions += (uint64_t)(mid - i);
+                    dst[k] = src[j++];
+                }
+            }
+        }
+        swap = src; src = dst; dst = swap;
+    }
+    return src;
 }
 
 const char *plb_status_string(int status)
@@ -451,25 +482,352 @@ int plb_linreg(const double *x, const double *y, size_t n, plb_linfit *out)
     return PLB_OK;
 }
 
+/* Theil–Sen. Up to PLB_SEN_SMALL points every slope is written out and
+ * sorted. Beyond that the median slope is selected without listing them:
+ *
+ * For a slope t give each point the key r = y - t*x. Of two points with
+ * x_i < x_j, the slope between them is below t exactly when r_i > r_j. So with
+ * the points in order of x, the number of slopes below t is the number of
+ * inversions in the order of r, which a merge sort counts in O(m log m).
+ *
+ * Start from the interval that holds every slope, sample slopes inside it,
+ * and move its ends to two sample values that enclose the median with high
+ * probability; the exact counts tell whether they do. Two or three rounds
+ * leave O(m) slopes, which are listed and sorted. (Dillencourt, Mount and
+ * Netanyahu 1992; Matousek 1991.) The sampling sequence is fixed, so equal
+ * input gives equal output, and it decides only the running time. */
+#define PLB_SEN_SMALL 64u
+#define PLB_SEN_SMALL_SCRATCH (PLB_SEN_SMALL + PLB_SEN_SMALL * (PLB_SEN_SMALL - 1u) / 2u)
+#define PLB_SEN_PER_POINT 12u         /* four point arrays and a slope buffer */
+#define PLB_SEN_MAX_POINTS 67108864u  /* 2^26: pair counts stay exact doubles */
+#define PLB_SEN_MAX_ROUNDS 200
+
+typedef struct {
+    double x, y;
+} plb_point;
+
+typedef char plb_point_fits_check[(sizeof(plb_point) == 2u * sizeof(double)) ? 1 : -1];
+
+/* Slopes to pick out of a merge, by their position in the order it meets
+ * them: one from each of `want` equal strata, or all of them (want == 0). */
+typedef struct {
+    double *out;
+    size_t have, room, want;
+    double stratum;  /* slopes per stratum */
+    double next;     /* position of the next one to take */
+    uint64_t seen;
+    uint64_t random;
+} plb_picker;
+
+/* Uniform in [0, 1), splitmix64. */
+static double plb_uniform(uint64_t *state)
+{
+    uint64_t z = (*state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return (double)((z ^ (z >> 31)) >> 11) * (1.0 / 9007199254740992.0);
+}
+
+static double plb_slope(const plb_point *a, const plb_point *b)
+{
+    return (b->y - a->y) / (b->x - a->x);
+}
+
+/* Exact sign of the sum of n doubles (n <= 6), by keeping the rounding error
+ * of every addition (Shewchuk 1997, grow-expansion). */
+static int plb_exact_sign(const double *term, int n)
+{
+    double e[6];
+    int i, k, len = 0;
+    for (i = 0; i < n; ++i) {
+        double q = term[i];
+        int kept = 0;
+        for (k = 0; k < len; ++k) {
+            double sum = q + e[k];
+            double part = sum - q;
+            double err = (q - (sum - part)) + (e[k] - part);
+            if (err != 0.0) e[kept++] = err;
+            q = sum;
+        }
+        if (q != 0.0) e[kept++] = q;
+        len = kept;
+    }
+    /* The parts do not overlap and grow in size: the last one decides. */
+    return (len == 0) ? 0 : (e[len - 1] > 0.0) - (e[len - 1] < 0.0);
+}
+
+/* Sign of r_a - r_b for the keys r = y - t*x, exact for finite t. For
+ * t = -inf the order is x ascending, for +inf x descending; equal x go by y. */
+static int plb_key_cmp(double t, const plb_point *a, const plb_point *b)
+{
+    double dy, tdx, d, bound, term[6];
+    if (a->x == b->x) return (a->y > b->y) - (a->y < b->y);
+    if (!plb_is_finite(t)) return ((a->x > b->x) == (t > 0.0)) ? -1 : 1;
+    dy = a->y - b->y;
+    tdx = t * (a->x - b->x);
+    d = dy - tdx;
+    /* Five roundings of at most 2^-53 each; the bound allows for eight. */
+    bound = (fabs(dy) + fabs(tdx)) * (8.0 / 9007199254740992.0);
+    if (d > bound) return 1;
+    if (d < -bound) return -1;
+    /* A tie, or too close to call: common, because t is itself a slope. */
+    term[0] = a->y;
+    term[1] = -b->y;
+    term[2] = -(t * a->x);
+    term[3] = -fma(t, a->x, term[2]);
+    term[4] = t * b->x;
+    term[5] = fma(t, b->x, -term[4]);
+    return plb_exact_sign(term, 6);
+}
+
+/* Take the wanted ones of the slopes between b and left[0..count). */
+static void plb_pick(plb_picker *p, const plb_point *left, size_t count,
+                     const plb_point *b)
+{
+    size_t i;
+    if (p->want == 0) {
+        for (i = 0; i < count && p->have < p->room; ++i) {
+            p->out[p->have++] = plb_slope(&left[i], b);
+        }
+        return;
+    }
+    while (p->have < p->want && p->next < (double)(p->seen + count)) {
+        i = (size_t)(p->next - (double)p->seen);
+        if (i >= count) i = count - 1; /* rounding guard */
+        p->out[p->have++] = plb_slope(&left[i], b);
+        p->next = floor(((double)p->have + plb_uniform(&p->random)) * p->stratum);
+        if (p->next < (double)p->seen) p->next = (double)p->seen;
+    }
+    p->seen += count;
+}
+
+/* Sort points by their key at t into one of a and tmp (returned), counting
+ * strict inversions and offering each of them to the picker if there is one. */
+static plb_point *plb_sort_by_key(plb_point *a, plb_point *tmp, size_t m,
+                                  double t, uint64_t *inversions, plb_picker *pick)
+{
+    plb_point *src = a, *dst = tmp;
+    size_t width;
+    *inversions = 0;
+    for (width = 1; width < m; width *= 2) {
+        size_t start;
+        plb_point *swap;
+        for (start = 0; start < m; start += 2 * width) {
+            size_t mid = (width < m - start) ? start + width : m;
+            size_t end = (width < m - mid) ? mid + width : m;
+            size_t i = start, j = mid, k;
+            for (k = start; k < end; ++k) {
+                if (i < mid && (j >= end || plb_key_cmp(t, &src[i], &src[j]) <= 0)) {
+                    dst[k] = src[i++];
+                } else {
+                    if (i < mid) {
+                        *inversions += (uint64_t)(mid - i);
+                        if (pick != NULL) plb_pick(pick, &src[i], mid - i, &src[j]);
+                    }
+                    dst[k] = src[j++];
+                }
+            }
+        }
+        swap = src; src = dst; dst = swap;
+    }
+    return src;
+}
+
+/* The arrays plb_theil_sen carves out of its scratch. */
+typedef struct {
+    plb_point *by_x;     /* ascending x, then y */
+    plb_point *by_low;   /* by key at the lower end of the interval */
+    plb_point *work[2];
+    double *slope;       /* sampled or listed slopes */
+    size_t room;         /* its length, also the length of work as doubles */
+    size_t m;
+    uint64_t same_point; /* pairs with equal x and equal y */
+} plb_sen_space;
+
+/* Count the slopes below t and the slopes up to t. The points sorted by their
+ * key are left in the returned array, those with equal keys in reverse order
+ * of x, so that pairs whose slope is t count as already swapped. */
+static plb_point *plb_sen_count(const plb_sen_space *s, double t,
+                                uint64_t *below, uint64_t *up_to)
+{
+    plb_point *p;
+    size_t i = 0;
+    uint64_t equal = 0;
+    memcpy(s->work[0], s->by_x, s->m * sizeof(plb_point));
+    p = plb_sort_by_key(s->work[0], s->work[1], s->m, t, below, NULL);
+    while (i < s->m) {
+        size_t last = i, lo, hi;
+        while (last + 1 < s->m && plb_key_cmp(t, &p[last], &p[last + 1]) == 0) ++last;
+        equal += (uint64_t)(last - i + 1) * (uint64_t)(last - i) / 2u;
+        for (lo = i, hi = last; lo < hi; ++lo, --hi) {
+            plb_point swap = p[lo];
+            p[lo] = p[hi];
+            p[hi] = swap;
+        }
+        i = last + 1;
+    }
+    *up_to = *below + (equal - s->same_point);
+    return p;
+}
+
+/* The slope of rank k (from 0) among `total`. *next receives the slope of rank
+ * k + 1 when it comes out of the same work, and is left alone otherwise. */
+static int plb_sen_select(const plb_sen_space *s, uint64_t total, uint64_t k,
+                          double *value, double *next)
+{
+    /* The slope is in the open interval (low, high), which holds the slopes of
+     * rank first .. last-1. */
+    double low = -INFINITY, high = INFINITY;
+    uint64_t first = 0, last = total, below, up_to;
+    int round, end;
+    plb_picker pick;
+    memset(&pick, 0, sizeof pick);
+    pick.random = 0x706C616E74ULL;
+    pick.out = s->slope;
+    pick.room = s->room;
+    memcpy(s->by_low, s->by_x, s->m * sizeof(plb_point));
+    for (round = 0; round < PLB_SEN_MAX_ROUNDS; ++round) {
+        uint64_t inside = last - first;
+        double *v, at, spread;
+        pick.have = 0;
+        pick.seen = 0;
+        pick.want = 0;
+        if (inside > s->room) {
+            pick.want = s->m;
+            pick.stratum = (double)inside / (double)pick.want;
+            pick.next = floor(plb_uniform(&pick.random) * pick.stratum);
+        }
+        memcpy(s->work[0], s->by_low, s->m * sizeof(plb_point));
+        (void)plb_sort_by_key(s->work[0], s->work[1], s->m, high, &up_to, &pick);
+        if (up_to != inside || pick.have == 0) return PLB_ERR_ARG; /* overflow */
+        v = plb_merge_sort(s->slope, (double *)s->work[0], pick.have, &below);
+        if (pick.want == 0) {
+            *value = v[k - first];
+            if (k + 1 < last) *next = v[k + 1 - first];
+            return PLB_OK;
+        }
+        if (v != s->slope) memcpy(s->slope, v, pick.have * sizeof(double));
+        /* Where the slope should be in the sample, and three standard
+         * deviations of that position: at most sqrt(n)/2 each. */
+        at = (double)(k - first) / (double)inside * (double)pick.have;
+        spread = 1.5 * sqrt((double)pick.have);
+        for (end = 0; end < 2; ++end) {
+            double pos = end ? at + spread : at - spread, t;
+            plb_point *p;
+            if (!(pos >= 0.0 && pos < (double)pick.have)) continue;
+            t = s->slope[(size_t)pos];
+            /* A slope is rounded, so one from inside can land on an end. */
+            if (t <= low) t = nextafter(low, INFINITY);
+            if (t >= high) t = nextafter(high, -INFINITY);
+            if (!(t > low && t < high)) {
+                *value = low; /* no double in between: exact to one rounding */
+                return PLB_OK;
+            }
+            p = plb_sen_count(s, t, &below, &up_to);
+            if (k < below) {
+                high = t;
+                last = below;
+            } else if (k >= up_to) {
+                low = t;
+                first = up_to;
+                memcpy(s->by_low, p, s->m * sizeof(plb_point));
+            } else {
+                *value = t;
+                if (k + 1 < up_to) *next = t;
+                return PLB_OK;
+            }
+        }
+    }
+    return PLB_ERR_ARG;
+}
+
 size_t plb_theil_sen_scratch(size_t n)
 {
-    size_t a, bhalf, pairs;
+    size_t need;
     if (n < 2) return n; /* no pairs possible; still need the value copies */
-    a = n;
-    bhalf = n - 1;
-    /* Halve whichever of n and n-1 is even, so a*bhalf == n*(n-1)/2 exactly. */
-    if (a & 1u) bhalf >>= 1; else a >>= 1;
-    pairs = plb_mul_checked(a, bhalf);
-    if (pairs == SIZE_MAX || pairs > SIZE_MAX - n) return SIZE_MAX;
-    return n + pairs; /* one value copy (n) + every pairwise slope */
+    if (n <= PLB_SEN_SMALL) return n + n * (n - 1) / 2;
+    if (n > PLB_SEN_MAX_POINTS) return SIZE_MAX;
+    /* Never less than for fewer points, so one buffer can serve them all. */
+    need = plb_mul_checked(PLB_SEN_PER_POINT, n);
+    return (need < PLB_SEN_SMALL_SCRATCH) ? PLB_SEN_SMALL_SCRATCH : need;
+}
+
+/* Every slope of m points, sorted: their median. s holds m*(m-1)/2 doubles. */
+static int plb_sen_all_pairs(const double *x, const double *y, size_t n,
+                             double *s, double *slope)
+{
+    size_t i, j, ns = 0;
+    for (i = 0; i < n; ++i) {
+        double xi = (x == NULL) ? (double)i : x[i];
+        if (!plb_is_finite(xi) || !plb_is_finite(y[i])) continue;
+        for (j = i + 1; j < n; ++j) {
+            double xj = (x == NULL) ? (double)j : x[j];
+            double dx;
+            if (!plb_is_finite(xj) || !plb_is_finite(y[j])) continue;
+            dx = xj - xi;
+            if (dx == 0.0) continue; /* vertical pair: no slope */
+            s[ns++] = (y[j] - y[i]) / dx;
+        }
+    }
+    if (ns == 0) return PLB_ERR_DEGEN; /* every x equal: no slope exists */
+    qsort(s, ns, sizeof(double), plb_cmp_double_asc);
+    *slope = plb_quantile_sorted(s, ns, 0.5);
+    return PLB_OK;
+}
+
+/* The median slope of m > PLB_SEN_SMALL points without listing every slope. */
+static int plb_sen_by_selection(const double *x, const double *y, size_t n,
+                                size_t m, double *scratch, double *slope)
+{
+    plb_sen_space s;
+    plb_point *p = (plb_point *)(void *)scratch;
+    uint64_t total, ignored;
+    double middle = 0.0, next = NAN, unused;
+    size_t i, j = 0;
+    int st;
+    s.m = m;
+    s.by_x = p;
+    s.by_low = p + m;
+    s.work[0] = p + 2 * m;
+    s.work[1] = p + 3 * m;
+    s.slope = scratch + 8 * m;
+    s.room = 4 * m;
+    s.same_point = 0;
+    for (i = 0; i < n; ++i) {
+        double xi = (x == NULL) ? (double)i : x[i];
+        if (!plb_is_finite(xi) || !plb_is_finite(y[i])) continue;
+        s.work[0][j].x = xi;
+        s.work[0][j].y = y[i];
+        ++j;
+    }
+    p = plb_sort_by_key(s.work[0], s.work[1], m, -INFINITY, &ignored, NULL);
+    memcpy(s.by_x, p, m * sizeof(plb_point));
+    p = s.by_x;
+    total = (uint64_t)m * (uint64_t)(m - 1) / 2u;
+    for (i = 0; i < m; i = j) { /* pairs with equal x have no slope */
+        size_t run = i;         /* start of the points equal to p[j - 1] */
+        for (j = i + 1; j < m && p[j].x == p[i].x; ++j) {
+            if (p[j].y != p[run].y) run = j;
+            s.same_point += (uint64_t)(j - run);
+        }
+        total -= (uint64_t)(j - i) * (uint64_t)(j - i - 1) / 2u;
+    }
+    if (total == 0) return PLB_ERR_DEGEN;
+    st = plb_sen_select(&s, total, (total - 1) / 2u, &middle, &next);
+    if (st == PLB_OK && total % 2u == 0) { /* the mean of the middle two */
+        if (isnan(next)) st = plb_sen_select(&s, total, total / 2u, &next, &unused);
+        middle += 0.5 * (next - middle);
+    }
+    if (st == PLB_OK) *slope = middle;
+    return st;
 }
 
 int plb_theil_sen(const double *x, const double *y, size_t n,
                  plb_senfit *out, double *scratch, size_t scratch_n)
 {
-    size_t i, j, m = 0, ns = 0;
-    int bad, index_mode = (x == NULL);
-    double *s, mx, my, b;
+    size_t i, j, m = 0;
+    int bad, st, index_mode = (x == NULL);
+    double *s, mx, my, b = 0.0;
     if (y == NULL || out == NULL) return PLB_ERR_NULL;
     s = plb_scratch_or_null(scratch, plb_theil_sen_scratch(n), scratch_n, &bad);
     if (bad) return PLB_ERR_SCRATCH;
@@ -493,24 +851,10 @@ int plb_theil_sen(const double *x, const double *y, size_t n,
     }
     qsort(s, m, sizeof(double), plb_cmp_double_asc);
     my = plb_quantile_sorted(s, m, 0.5);
-    /* Pairwise slopes go after the median copies; reusing s[0..m) is safe
-     * because both medians are already taken. */
-    for (i = 0; i < n; ++i) {
-        double xi = index_mode ? (double)i : x[i];
-        if (!plb_is_finite(xi) || !plb_is_finite(y[i])) continue;
-        for (j = i + 1; j < n; ++j) {
-            double xj = index_mode ? (double)j : x[j];
-            double dx;
-            if (!plb_is_finite(xj) || !plb_is_finite(y[j])) continue;
-            dx = xj - xi;
-            if (dx == 0.0) continue; /* vertical pair: no slope */
-            s[m + ns] = (y[j] - y[i]) / dx;
-            ++ns;
-        }
-    }
-    if (ns == 0) return PLB_ERR_DEGEN; /* every x equal: no slope exists */
-    qsort(s + m, ns, sizeof(double), plb_cmp_double_asc);
-    b = plb_quantile_sorted(s + m, ns, 0.5);
+    /* Both medians are taken, so the slopes can use the scratch from its start. */
+    st = (m <= PLB_SEN_SMALL) ? plb_sen_all_pairs(x, y, n, s, &b)
+                              : plb_sen_by_selection(x, y, n, m, s, &b);
+    if (st != PLB_OK) return st;
     out->slope = b;
     out->intercept = my - b * mx;
     out->n = m;
@@ -633,15 +977,16 @@ int plb_kmeans_1d(const double *x, size_t n, size_t k, size_t max_iter,
 
 size_t plb_mann_kendall_scratch(size_t n)
 {
-    return plb_mul_checked(2u, n); /* values in order + sorted copy */
+    return plb_mul_checked(2u, n); /* values and the merge buffer */
 }
 
 int plb_mann_kendall(const double *x, size_t n, plb_mann_kendall_result *out,
                     double *scratch, size_t scratch_n)
 {
     double *v, *sorted, tie = 0.0, var, sd, z;
-    size_t i, j, m = 0;
-    int64_t s = 0;
+    size_t i, m = 0;
+    uint64_t pairs, falling = 0, tied = 0;
+    int64_t s;
     int bad;
     if (x == NULL || out == NULL) return PLB_ERR_NULL;
     v = plb_scratch_or_null(scratch, plb_mann_kendall_scratch(n), scratch_n, &bad);
@@ -652,26 +997,21 @@ int plb_mann_kendall(const double *x, size_t n, plb_mann_kendall_result *out,
     if (m < 3) return PLB_ERR_NODATA;
     /* |S| <= m*(m-1)/2 must fit int64; above ~4.29e9 it does not. */
     if (m > 4294967295ULL) return PLB_ERR_ARG;
-    for (i = 0; i + 1 < m; ++i) {
-        for (j = i + 1; j < m; ++j) {
-            if (v[j] > v[i]) ++s;
-            else if (v[j] < v[i]) --s;
-        }
-    }
-    sorted = v + n; /* second half of the scratch */
-    memcpy(sorted, v, m * sizeof(double));
-    qsort(sorted, m, sizeof(double), plb_cmp_double_asc);
-    /* tie groups feed both the variance correction and (via no strict
-     * comparisons above) already reduced S. */
+    /* A pair that falls is an inversion, which sorting counts on the way; ties
+     * are adjacent afterwards. Every other pair rises. */
+    sorted = plb_merge_sort(v, v + n, m, &falling);
     i = 0;
-    while (i < m) {
+    while (i < m) { /* tie groups also correct the variance */
         size_t last = i;
         double t;
         while (last + 1 < m && sorted[last + 1] == sorted[i]) ++last;
         t = (double)(last - i + 1);
         if (t > 1.0) tie += t * (t - 1.0) * (2.0 * t + 5.0);
+        tied += (uint64_t)(last - i + 1) * (uint64_t)(last - i) / 2u;
         i = last + 1;
     }
+    pairs = (uint64_t)m * (uint64_t)(m - 1) / 2u;
+    s = (int64_t)(pairs - tied - falling) - (int64_t)falling;
     var = ((double)m * (double)(m - 1) * (2.0 * (double)m + 5.0) - tie) / 18.0;
     if (var < 0.0) var = 0.0; /* rounding guard */
     out->s = s;

@@ -75,8 +75,8 @@ code, suitable for a log line or a report message.
 - Input, output and scratch arrays must not overlap.
 - Counts are `size_t`. Kernels that square a count (Theil-Sen pairs,
   Mann-Kendall `S`) stay exact below about 2^26 elements; above that the pair
-  count no longer fits a `double` exactly. The scratch helper then returns
-  `SIZE_MAX`, which means "no real buffer is large enough for this input"; the
+  count no longer fits a `double` exactly. The Theil-Sen scratch helper then
+  returns `SIZE_MAX`, which means "no real buffer is large enough for this input"; the
   call must not be attempted. Mann-Kendall needs at least three finite values
   and refuses a pair count that would overflow its 64-bit accumulator.
 
@@ -85,8 +85,8 @@ code, suitable for a log line or a report message.
 The `*_scratch` helpers return the number of `double` values a call needs.
 `plb_quantile_scratch(n)` is `n`, `plb_mad_scratch(n)` is `n`,
 `plb_spearman_scratch(n)` is `4n`, `plb_mann_kendall_scratch(n)` is `2n`,
-`plb_theil_sen_scratch(n)` is `n + n(n-1)/2`, and `plb_kmeans_scratch(k)` is
-`3k`. Pass a buffer of at least that many doubles; the kernel sorts into it
+`plb_theil_sen_scratch(n)` is `n + n(n-1)/2` up to 64 points and
+`max(2080, 12n)` above, and `plb_kmeans_scratch(k)` is `3k`. Pass a buffer of at least that many doubles; the kernel sorts into it
 and leaves the contents unspecified afterwards. A helper that returns `0`
 means no scratch is needed.
 
@@ -218,9 +218,32 @@ constant.
 
 `plb_theil_sen` fits the line whose slope is the median of all pairwise
 slopes, with `intercept = median(y) - slope * median(x)`. It is robust to a
-few outlying samples but quadratic in the sample size. Pass `x == NULL` for
+few outlying samples. Pass `x == NULL` for
 index mode, where sample `i` is at time `i`; this is the usual case for a
 sensor series with regular sampling.
+
+A recording of 20,000 samples has 200 million pairs. Above 64 points the
+kernel does not list them. With the points in order of `x`, the number of
+slopes below `t` is the number of inversions in the order of `y - t*x`, which a
+merge sort counts. Sampled slopes give an interval that holds the median and
+few others, exact counts confirm it, and only the slopes inside are listed
+(Matoušek 1991; Dillencourt, Mount and Netanyahu 1992). Memory is `12n`
+doubles and time grows as `n log n`. Measured on one x86-64 core with GCC
+`-O2`, whole-process peak memory:
+
+| Samples | Listing every slope | Selecting the median |
+| ---: | ---: | ---: |
+| 1,000 | 0.07 s, 9 MB | 0.001 s, 2 MB |
+| 5,000 | 2.0 s, 193 MB | 0.007 s, 2 MB |
+| 20,000 | 41.5 s, 3.1 GB | 0.045 s, 4 MB |
+| 86,400 (a day of seconds) | not possible | 0.25 s, 9 MB |
+| 1,000,000 | not possible | 3.6 s, 82 MB |
+
+Two keys that agree to the last digits are compared exactly, so ties, which
+quantised sensors produce by the thousand, are counted correctly. The result
+differs from the median of the full list by at most the rounding of one slope.
+Do not compile the kernel with `-ffast-math`: exact comparison needs IEEE
+rounding.
 
 ```c
 plb_linfit fit;
@@ -281,7 +304,12 @@ tie-corrected variance of `S`, a continuity-corrected normal score `z` and a
 two-sided `p_value`. `trend` is `+1` for an upward trend, `-1` for downward
 and `0` when no direction is found. The normal approximation is only
 meaningful for roughly ten or more samples; report smaller samples as weak
-evidence. Cost is `O(n^2)`.
+evidence. A falling pair is an inversion, so one merge sort yields `S` in
+`O(n log n)`.
+
+The test assumes independent samples. Neighbouring readings of a process
+signal are not independent, which makes `p_value` far too small on a raw
+recording. Test medians of blocks longer than the process takes to settle.
 
 ```c
 plb_mann_kendall_result mk;
@@ -537,7 +565,7 @@ ordinary slices and never write `unsafe`:
 | `kmeans_1d(&[f64], k, max_iter, tol)` | `Result<KMeans>` |
 | `mann_kendall(&[f64])` | `Result<MannKendall>` |
 | `status_string(code)` | `&'static str` |
-| `quantile_scratch_len(n)`, `mad_scratch_len(n)`, `spearman_scratch_len(n)`, `theil_sen_scratch_len(n)`, `kmeans_scratch_len(k)`, `mann_kendall_scratch_len(n)` | `Result<usize>`: the `f64` count the matching wrapper allocates (`theil_sen_scratch_len(n)` is `n + n*(n-1)/2`, for even and odd `n`) |
+| `quantile_scratch_len(n)`, `mad_scratch_len(n)`, `spearman_scratch_len(n)`, `theil_sen_scratch_len(n)`, `kmeans_scratch_len(k)`, `mann_kendall_scratch_len(n)` | `Result<usize>`: the `f64` count the matching wrapper allocates (`theil_sen_scratch_len(n)` is `n + n*(n-1)/2` up to 64 points, then `max(2080, 12*n)`) |
 
 The wrapper checks paired lengths before the call, validates parameters
 (`q`, `max_lag`, `k`, `max_iter`, `tol`, finite `target` and `slack`), sizes
