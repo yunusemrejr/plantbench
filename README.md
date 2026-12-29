@@ -9,7 +9,31 @@
 
 [**Demo HTML**](https://github.com/yunusemrejr/plantbench/raw/refs/heads/main/docs/demo.html) · [Shift summary](docs/shift-summary.txt)
 
-[Find a tool](#the-tools) · [Worked example](#one-recording-two-tools) · [Gallery](#try-the-gallery) · [CSV guide](docs/table.md) · [Numerics](docs/numerics.md) · [Report API](docs/report-api.md) · [Tests](https://github.com/yunusemrejr/plantbench/actions/workflows/ci.yml)
+[First look](#take-a-first-look) · [Find a tool](#the-tools) · [Worked example](#one-recording-two-tools) · [Gallery](#try-the-gallery) · [CSV guide](docs/table.md) · [Numerics](docs/numerics.md) · [Report API](docs/report-api.md) · [Tests](https://github.com/yunusemrejr/plantbench/actions/workflows/ci.yml)
+
+## Take a first look
+
+Start here with any export. `plantbench` reads the file, checks every signal and writes one report.
+
+```sh
+cargo install --git https://github.com/yunusemrejr/plantbench --locked
+plantbench demo              # a synthetic day with one fault of each kind
+plantbench export.csv        # writes export.plantbench.html beside the file
+```
+
+```text
+plantbench-demo.csv: 6 things to review in 9 signals: 2 gaps, 1 stuck value, 1 range limit, 1 signal with spikes, 1 drift.
+  gap          All 9 signals have no readings for 6 min 20 s
+  gap          FT-204.PV has no readings for 10 min 20 s
+  stuck        TT-310.PV held exactly 66.2 degC for 1 h 29 min
+  range limit  LT-202.PV sits at its highest value, 100 %, for 19.7 % of its readings
+  spikes       PT-118.PV has 3 isolated spikes, up to 16 bar
+  drift        AT-415.PV rises steadily, by about 0.62 pH over 23 h 59 min
+```
+
+The report shows each finding on its signal, a map of where data is missing, a table of all signals and what the reader repaired. Exit code `0` means nothing to review, `1` something to review and `2` that it could not run, so it can guard a script; `--json` prints the same result for one. States, setpoints and totalisers are recognised and checked only for gaps. `plantbench --help` lists the options, and [the command guide](docs/command.md) the rules behind each finding.
+
+Then choose the tool that answers your question.
 
 ## The tools
 
@@ -66,6 +90,7 @@ Open `gallery.html` locally, or save **Demo HTML** above and open it in a browse
 
 ### Inside the library
 
+- [plantbench](docs/command.md) is the command above, built on the four modules below.
 - [table](docs/table.md) reads historian, PLC and logger exports. It aligns signals and records units, gaps and parsing decisions.
 - [num](docs/numerics.md) supplies robust statistics, trend tests and linear algebra.
 - [report](docs/report-api.md) renders one HTML file for desktop, phone and print.
