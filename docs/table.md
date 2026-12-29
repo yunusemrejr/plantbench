@@ -112,12 +112,32 @@ seconds.
 same time keep the last one; both are counted in `notes`. Rows whose time
 cannot be read are skipped and counted.
 
-**Quality column.** `quality_column`, else a column called `quality`,
-`status`, `flag` or `qc`, else `<signal>_quality` for that signal. It is not
-returned as a signal. A reading is bad, and becomes `NaN`, when the quality
-is below 192 (OPC DA: 192 and up is good); a column holding only 0 and 1 is
-read as flags with 1 good; the words good, ok, true and valid are good,
-anything else is bad. The number of blanked values is in `notes`.
+**Quality column.** `quality_column`, else a column called `OPCQuality`, else
+`StatusCode`, else `quality`, `status`, `flag` or `qc`, else
+`<signal>_quality` (or `_status`, `_flag`, `_status_code`...) for that signal.
+It is not returned as a signal. A reading of bad or uncertain quality becomes
+`NaN`; the number of blanked values is in `notes`.
+
+Historians do not agree on the numbers: 0 is *bad* in OPC DA and *good* in
+OPC UA. The first rule that fits the whole column decides:
+
+| The column | Read as | Good |
+| --- | --- | --- |
+| is named `StatusCode`, or holds a number beyond 16 bits | OPC UA StatusCode (also `0x80310000`, or signed) | top two bits 00: `0`, `0x00960000` |
+| is named `OPCQuality` | OPC DA | bits 6 and 7 set: 192 to 255, vendor byte ignored |
+| holds only 0 | good throughout, with a note | `0` |
+| holds only 0 and 1 | flags; a note if most are 0 | `1` |
+| holds 100 and nothing above it | percent good (GE Proficy) | `100` |
+| anything else | OPC DA | as above |
+
+`Quality` in an AVEVA Historian export has 0 for good and 1 for bad, which
+looks like a flag column with the opposite meaning. `OPCQuality` is used when
+the export has it; without it, set `quality_codes: QualityCodes::ZeroIsGood`.
+`QualityCodes` can force every row of the table above.
+
+Words are read under every setting: text starting with *good*
+(`Good (192)`, `GOOD_LOCAL_OVERRIDE`, `GoodClamped`), or *ok*, *true*,
+*valid* or *g* is good; any other text and an empty cell are not.
 
 **Which columns become signals.** With `columns` empty: every column, except
 the time, quality and key columns, where at least half the values are
@@ -125,8 +145,8 @@ numbers. With `columns` set: exactly those, in that order. A missing column
 name is an error that lists the columns found.
 
 `SeriesOptions`: `raw`, `columns`, `time_column`, `date_column`,
-`time_of_day_column`, `day_month`, `quality_column`, `tag_column`,
-`value_column`.
+`time_of_day_column`, `day_month`, `quality_column`, `quality_codes`,
+`tag_column`, `value_column`.
 
 ## `Table` helpers
 
