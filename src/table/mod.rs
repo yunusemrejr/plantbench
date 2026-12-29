@@ -16,5 +16,5 @@ mod series;
 mod time;
 
 pub use raw::{parse_number, read_raw, Decimal, Delimiter, Encoding, Raw, RawOptions, TableError};
-pub use series::{read_series, DayMonth, Series, SeriesOptions, Table};
+pub use series::{read_series, DayMonth, QualityCodes, Series, SeriesOptions, Table};
 pub use time::{format_timestamp, parse_timestamp};

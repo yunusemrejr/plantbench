@@ -17,8 +17,6 @@ const TIME_COLUMN_SHARE: f64 = 0.5;
 /// Share of a column's values that must be numbers for it to be a signal; a
 /// few unreadable cells must not drop a whole signal.
 const SIGNAL_SHARE: f64 = 0.5;
-/// OPC DA quality codes of 192 and above are good.
-const OPC_GOOD: f64 = 192.0;
 
 /// How a date such as `03/04/2024` is read when the text does not say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -32,6 +30,31 @@ pub enum DayMonth {
     DayFirst,
     /// `03/04/2024` is 4 March.
     MonthFirst,
+}
+
+/// What the numbers in a quality column mean. Historians disagree: 0 is bad in
+/// OPC DA and good in OPC UA. Words such as `Good` or `BadNoData` are read the
+/// same way under every setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QualityCodes {
+    /// Decide from the column: its name and the numbers in it. See
+    /// `docs/table.md` for the order of the rules. A choice that the numbers
+    /// leave open is noted.
+    #[default]
+    Infer,
+    /// OPC DA: bits 6 and 7 are the quality, so 192 to 255 is good. A vendor
+    /// byte above them is ignored.
+    OpcDa,
+    /// OPC UA StatusCode: the top two of 32 bits are the severity, so 0 is good
+    /// and 0x80000000 (also written as a negative number) is bad.
+    OpcUa,
+    /// Share of the interval that was good, as in GE Proficy: 100 is good.
+    Percent,
+    /// A flag where 1 is good and 0 is bad.
+    OneIsGood,
+    /// A code where 0 is good and anything else is not, as in the `Quality`
+    /// column of AVEVA Historian.
+    ZeroIsGood,
 }
 
 /// Settings for [`read_series`]. Everything left at its default is detected.
@@ -53,6 +76,8 @@ pub struct SeriesOptions {
     /// One quality column for every signal. Otherwise a column named
     /// `quality`, `status` or `flag`, or `<signal>_quality`, is used.
     pub quality_column: Option<String>,
+    /// What the numbers in a quality column mean.
+    pub quality_codes: QualityCodes,
     /// Long layout: the column naming the signal and the column with its
     /// value. Detected from names like `tag`, `name` and `value` when unset.
     pub tag_column: Option<String>,
@@ -223,9 +248,9 @@ impl Table {
 /// Excel serial days or elapsed seconds, or a Date and a Time column that are
 /// joined. Rows are sorted by time and rows sharing a time keep the last one;
 /// both are noted. Cells that are not numbers become `NaN` and are counted in
-/// the notes. A quality column turns bad readings into `NaN`: numbers of 192
-/// and above are good (OPC DA), a column holding only 0 and 1 is read as
-/// flags with 1 good, and the words good, ok, true and valid are good.
+/// the notes. A quality column turns bad readings into `NaN`; OPC DA quality,
+/// OPC UA status codes, flags and words such as `Good (192)` are told apart,
+/// see [`QualityCodes`].
 ///
 /// An empty, binary or header-only file, or one with no time column or no
 /// numeric column, is a [`TableError`] saying what was expected and found.
@@ -656,35 +681,117 @@ impl Tally {
     }
 }
 
-/// How a quality column is read.
+/// How one quality column is read.
 struct QualityRule {
-    flags: bool,
+    /// Never [`QualityCodes::Infer`].
+    codes: QualityCodes,
+    /// Said once per column when the choice needs an explanation.
+    note: Option<String>,
 }
 
 impl QualityRule {
-    fn for_column(cells: &[&str], comma: bool) -> Self {
+    fn for_column(name: &str, cells: &[&str], comma: bool, wanted: QualityCodes) -> Self {
+        if wanted != QualityCodes::Infer {
+            return Self {
+                codes: wanted,
+                note: None,
+            };
+        }
         let numbers: Vec<f64> = cells
             .iter()
-            .filter_map(|c| parse_number(c, comma))
+            .filter_map(|c| quality_number(c, comma))
             .collect();
-        Self {
-            flags: !numbers.is_empty() && numbers.iter().all(|&n| n == 0.0 || n == 1.0),
-        }
+        let any = |f: fn(f64) -> bool| numbers.iter().any(|&n| f(n));
+        let all = |f: fn(f64) -> bool| !numbers.is_empty() && numbers.iter().all(|&n| f(n));
+        let plain = normalise(name);
+        // OPC DA quality has 16 bits. Anything wider is an OPC UA StatusCode.
+        let wide = any(|n| n.abs() >= 65_536.0);
+        let (codes, note) = if wide || STATUS_CODE_NAMES.iter().any(|n| plain.ends_with(n)) {
+            let note = wide.then(|| format!("{name}: read as OPC UA status codes, 0 is good"));
+            (QualityCodes::OpcUa, note)
+        } else if OPC_DA_NAMES.contains(&plain.as_str()) {
+            (QualityCodes::OpcDa, None)
+        } else if all(|n| n == 0.0) {
+            let note = format!(
+                "{name}: every reading is marked 0; read as good, as OPC UA and AVEVA Historian write it (set quality_codes if 0 means bad here)"
+            );
+            (QualityCodes::ZeroIsGood, Some(note))
+        } else if all(|n| n == 0.0 || n == 1.0) {
+            let zeros = numbers.iter().filter(|&&n| n == 0.0).count();
+            let note = (zeros * 2 > numbers.len()).then(|| {
+                format!(
+                    "{name}: {zeros} of {} readings are marked 0 and read as bad (set quality_codes if 0 means good here, as in AVEVA Historian)",
+                    numbers.len()
+                )
+            });
+            (QualityCodes::OneIsGood, note)
+        } else if any(|n| n == 100.0) && all(|n| (0.0..=100.0).contains(&n)) {
+            // 100 is no defined OPC DA quality, so this is a percentage.
+            let note = format!("{name}: read as percent good, only 100 is good");
+            (QualityCodes::Percent, Some(note))
+        } else {
+            (QualityCodes::OpcDa, None)
+        };
+        Self { codes, note }
     }
 
     fn is_good(&self, cell: &str, comma: bool) -> bool {
-        match parse_number(cell, comma) {
-            Some(q) if self.flags => q >= 1.0,
-            Some(q) => q >= OPC_GOOD,
-            None => ["good", "ok", "true", "valid", "g"]
-                .iter()
-                .any(|w| cell.trim().eq_ignore_ascii_case(w)),
+        let Some(q) = quality_number(cell, comma) else {
+            return is_good_word(cell);
+        };
+        match self.codes {
+            QualityCodes::OpcUa => {
+                // Bad codes appear as negative numbers when a tool prints the
+                // 32 bits as signed.
+                let q = if q < 0.0 { q + 4_294_967_296.0 } else { q };
+                (0.0..1_073_741_824.0).contains(&q)
+            }
+            QualityCodes::Percent => q >= 100.0,
+            QualityCodes::OneIsGood => q >= 1.0,
+            QualityCodes::ZeroIsGood => q == 0.0,
+            QualityCodes::OpcDa | QualityCodes::Infer => q >= 0.0 && q as u64 & 0xC0 == 0xC0,
         }
     }
 }
 
+/// The number of a quality cell: `192`, `0x80310000`, or either followed by its
+/// name as in `192 (Good)`.
+fn quality_number(cell: &str, comma: bool) -> Option<f64> {
+    if let Some(n) = parse_number(cell, comma) {
+        return Some(n);
+    }
+    let cell = cell.trim();
+    let first = cell.split([' ', '(', '[', ':']).next()?;
+    match first.strip_prefix("0x").or(first.strip_prefix("0X")) {
+        Some(hex) => u32::from_str_radix(hex, 16).ok().map(f64::from),
+        None => parse_number(first, comma),
+    }
+}
+
+/// `Good`, `GOOD (192)`, `Good, non-specific`, `GoodClamped`, `ok`, `true`...
+fn is_good_word(cell: &str) -> bool {
+    let cell = cell.trim();
+    let end = cell
+        .find(|c: char| !c.is_alphabetic())
+        .unwrap_or(cell.len());
+    let word = cell[..end].to_lowercase();
+    word.starts_with("good") || ["ok", "true", "valid", "g"].contains(&word.as_str())
+}
+
 const QUALITY_NAMES: [&str; 6] = ["quality", "quality_code", "status", "flag", "qc", "q"];
-const QUALITY_SUFFIXES: [&str; 5] = ["_quality", "_q", "_status", "_flag", "_qc"];
+/// Names that say which codes the column holds. They win over the plain names:
+/// AVEVA Historian exports `Quality` (0 is good) beside `OPCQuality` (192 is).
+const OPC_DA_NAMES: [&str; 2] = ["opcquality", "opc_quality"];
+const STATUS_CODE_NAMES: [&str; 2] = ["statuscode", "status_code"];
+const QUALITY_SUFFIXES: [&str; 7] = [
+    "_quality",
+    "_q",
+    "_status",
+    "_flag",
+    "_qc",
+    "_statuscode",
+    "_status_code",
+];
 
 /// Split `Temperature [degC]` or `Flow (m3/h)` into name and unit.
 fn split_unit(header: &str) -> (String, String) {
@@ -706,7 +813,10 @@ fn quality_columns(ctx: &Ctx, opts: &SeriesOptions) -> Result<(Option<usize>, Ve
     let headers = &ctx.raw.headers;
     let global = match &opts.quality_column {
         Some(name) => Some(ctx.find(name)?),
-        None => ctx.find_any(&QUALITY_NAMES),
+        None => ctx
+            .find_any(&OPC_DA_NAMES)
+            .or_else(|| ctx.find_any(&STATUS_CODE_NAMES))
+            .or_else(|| ctx.find_any(&QUALITY_NAMES)),
     };
     let mut own: Vec<Option<usize>> = vec![None; headers.len()];
     for (q, h) in headers.iter().enumerate() {
@@ -768,10 +878,21 @@ fn build_wide(ctx: &Ctx, opts: &SeriesOptions, notes: &mut Notes) -> Result<Tabl
         ));
     }
     let mut series = Vec::with_capacity(signals.len());
+    let mut noted: Vec<usize> = Vec::new();
     for &col in &signals {
         let (name, unit) = split_unit(&ctx.raw.headers[col]);
         let quality = own_quality[col].or(global_quality).filter(|&q| q != col);
-        let rule = quality.map(|q| QualityRule::for_column(&ctx.column(q), ctx.comma));
+        let rule = quality.map(|q| {
+            let header = &ctx.raw.headers[q];
+            QualityRule::for_column(header, &ctx.column(q), ctx.comma, opts.quality_codes)
+        });
+        if let (Some(q), Some(QualityRule { note: Some(n), .. })) = (quality, &rule) {
+            // One column can grade every signal: explain it once.
+            if !noted.contains(&q) {
+                noted.push(q);
+                notes.add(n.clone());
+            }
+        }
         let mut tally = Tally::default();
         let values = rows
             .iter()
@@ -826,7 +947,13 @@ fn build_long(
         "birim",
     ]);
     let (global_quality, _) = quality_columns(ctx, opts)?;
-    let rule = global_quality.map(|q| QualityRule::for_column(&ctx.column(q), ctx.comma));
+    let rule = global_quality.map(|q| {
+        let header = &ctx.raw.headers[q];
+        QualityRule::for_column(header, &ctx.column(q), ctx.comma, opts.quality_codes)
+    });
+    if let Some(QualityRule { note: Some(n), .. }) = &rule {
+        notes.add(n.clone());
+    }
 
     let mut axis: Vec<f64> = times
         .iter()
@@ -1051,6 +1178,133 @@ mod tests {
         let flags =
             read("time,v,status\n2024-03-05 08:00:00,1,1\n2024-03-05 08:01:00,2,0\n").unwrap();
         assert!(flags.series[0].values[0] == 1.0 && flags.series[0].values[1].is_nan());
+    }
+
+    /// Values of the first signal, with `None` for a gap.
+    fn graded(text: &str, codes: QualityCodes) -> (Vec<Option<f64>>, String) {
+        let opts = SeriesOptions {
+            quality_codes: codes,
+            ..Default::default()
+        };
+        let t = read_series_bytes(text.as_bytes(), &opts).unwrap();
+        let values = t.series[0].values.iter();
+        let kept = values.map(|v| v.is_finite().then_some(*v)).collect();
+        (kept, t.notes.join(" | "))
+    }
+
+    /// Three readings 1, 2, 3 with these quality cells.
+    fn three(header: &str, q: [&str; 3]) -> String {
+        format!(
+            "time_s,v,{header}\n0,1,\"{}\"\n1,2,\"{}\"\n2,3,\"{}\"\n",
+            q[0], q[1], q[2]
+        )
+    }
+
+    #[test]
+    fn quality_codes_of_each_historian() {
+        use QualityCodes::Infer;
+        let all = vec![Some(1.0), Some(2.0), Some(3.0)];
+        let first = vec![Some(1.0), None, None];
+        for (header, cells, want, note) in [
+            // OPC UA: 0 is good. Uncertain and bad are not, whatever the size.
+            (
+                "status",
+                ["0", "2147483648", "1073741824"],
+                &first,
+                "OPC UA",
+            ),
+            (
+                "status",
+                ["0", "-2147483648", "-2144010240"],
+                &first,
+                "OPC UA",
+            ),
+            (
+                "status",
+                ["0x00000000", "0x80310000 (BadNoData)", "0x40000000"],
+                &first,
+                "OPC UA",
+            ),
+            ("StatusCode", ["0", "9830400", "3145728"], &all, "OPC UA"),
+            ("Status Code", ["0", "0", "0"], &all, ""),
+            // All 0 is a healthy OPC UA or AVEVA recording, not an all-bad one.
+            (
+                "quality",
+                ["0", "0", "0"],
+                &all,
+                "every reading is marked 0",
+            ),
+            ("OPCQuality", ["0", "0", "1"], &vec![None; 3], "bad quality"),
+            // OPC DA with a limit bit, uncertain, and a vendor byte.
+            ("quality", ["195", "64", "24"], &first, "bad quality"),
+            ("quality", ["448", "256", "0"], &first, "bad quality"),
+            // GE Proficy percent good.
+            ("quality", ["100", "50", "0"], &first, "percent good"),
+            (
+                "quality",
+                ["1", "0", "0"],
+                &first,
+                "2 of 3 readings are marked 0",
+            ),
+            // Words, with and without the code behind them.
+            (
+                "quality",
+                ["Good (192)", "Good, Non-Specific", "GOOD_LOCAL_OVERRIDE"],
+                &all,
+                "",
+            ),
+            (
+                "quality",
+                ["GoodClamped", "BadNoData", "UncertainLastUsableValue"],
+                &first,
+                "bad quality",
+            ),
+            (
+                "quality",
+                ["192 (Good)", "0 (Bad)", ""],
+                &first,
+                "bad quality",
+            ),
+            (
+                "quality",
+                ["ok", "not good", "goofy"],
+                &first,
+                "bad quality",
+            ),
+        ] {
+            let (got, notes) = graded(&three(header, cells), Infer);
+            assert_eq!(&got, want, "{header} {cells:?}: {notes}");
+            assert!(notes.contains(note), "{header} {cells:?}: {notes}");
+        }
+    }
+
+    #[test]
+    fn quality_codes_can_be_forced() {
+        use QualityCodes::*;
+        let flags = three("quality", ["0", "1", "0"]);
+        for (codes, want) in [
+            (OneIsGood, [None, Some(2.0), None]),
+            (ZeroIsGood, [Some(1.0), None, Some(3.0)]),
+            (OpcDa, [None, None, None]),
+            (OpcUa, [Some(1.0), Some(2.0), Some(3.0)]),
+            (Percent, [None, None, None]),
+        ] {
+            assert_eq!(graded(&flags, codes).0, want, "{codes:?}");
+        }
+    }
+
+    #[test]
+    fn a_named_code_column_wins_and_is_explained_once() {
+        // The columns AVEVA Historian returns: Quality 0 is good, 1 is bad.
+        let t = read("DateTime,TagName,Value,Quality,QualityDetail,OPCQuality\n2024-03-05 08:00:00,a,1,0,192,192\n2024-03-05 08:01:00,a,2,1,24,24\n").unwrap();
+        assert_eq!(t.series[0].values[0], 1.0);
+        assert!(t.series[0].values[1].is_nan());
+        let t = read("time_s,a,b,status\n0,1,2,0\n1,3,4,2147483648\n").unwrap();
+        let said = t.notes.iter().filter(|n| n.contains("OPC UA")).count();
+        assert_eq!((t.series.len(), said), (2, 1), "{:?}", t.notes);
+        let t = read("time_s,a,a_status_code\n0,1,0\n1,3,2147483648\n").unwrap();
+        assert_eq!(t.series.len(), 1);
+        assert!(t.series[0].values[0] == 1.0 && t.series[0].values[1].is_nan());
     }
 
     #[test]

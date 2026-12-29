@@ -184,8 +184,17 @@ fn wide_and_long_layouts_give_the_same_signals() {
 
 #[test]
 fn quality_column_blanks_bad_readings() {
+    // The same three readings, the middle one bad, as three systems grade them.
+    for file in ["quality.csv", "quality_aveva.csv", "quality_opcua.csv"] {
+        let t = series(file);
+        assert_eq!(t.series.len(), 1, "{file}: no quality column is a signal");
+        let v = &t.series[0].values;
+        assert!(
+            v[0] == 71.5 && v[1].is_nan() && v[2] == 72.4,
+            "{file}: {v:?}"
+        );
+    }
     let t = series("quality.csv");
-    assert_eq!(t.series.len(), 1, "the quality column is not a signal");
     let v = &t.series[0].values;
     assert_eq!(v[0], 71.5);
     assert!(v[1].is_nan());
