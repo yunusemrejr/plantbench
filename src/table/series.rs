@@ -403,14 +403,20 @@ fn find_time_source(ctx: &Ctx, opts: &SeriesOptions) -> Result<TimeSource> {
     let date = ctx.find_any(&["date", "datum", "tarih", "day"]);
     let clock = ctx.find_any(&["time", "uhrzeit", "zeit", "saat", "time_of_day"]);
     if let (Some(date), Some(clock)) = (date, clock) {
-        let clocks = ctx.column(clock);
-        let times_only = clocks
-            .iter()
-            .all(|c| c.is_empty() || (c.contains(':') && parse_time_of_day(c).is_some()));
+        // A damaged row must not hide the pair: without the clock, every
+        // reading of a day would land on the same time.
+        let share = |cells: &[&str], fits: fn(&str) -> bool| {
+            let filled = cells.iter().filter(|c| !c.is_empty()).count();
+            let hits = cells.iter().filter(|c| !c.is_empty() && fits(c)).count();
+            filled > 0 && hits as f64 >= TIME_COLUMN_SHARE * filled as f64
+        };
         let dates = ctx.column(date);
+        let is_clock = |c: &str| c.contains(':') && parse_time_of_day(c).is_some();
         // Eight digits are a date here, because the column is named as one.
-        let compact = |c: &&str| c.is_empty() || parse_compact_date(c).is_some();
-        if times_only && (is_calendar_column(&dates) || dates.iter().all(compact)) {
+        let is_compact = |c: &str| parse_compact_date(c).is_some();
+        if share(&ctx.column(clock), is_clock)
+            && (is_calendar_column(&dates) || share(&dates, is_compact))
+        {
             return Ok(TimeSource::Split { date, clock });
         }
     }
@@ -1131,6 +1137,27 @@ mod tests {
     fn eight_digit_dates_need_a_date_column() {
         let t = read("Date,Time,v\n20240305,08:00:00,1\n20240305,08:01:00,2\n").unwrap();
         assert_eq!(t.time, vec![1_709_625_600.0, 1_709_625_660.0]);
+        // Damaged cells in either column cost their own rows and no others.
+        for damaged in [
+            "NA,08:01:00",
+            "20240305,NA",
+            "20249999,08:01:00",
+            ",08:01:00",
+        ] {
+            let text = format!(
+                "Date,Time,v\n20240305,08:00:00,1\n{damaged},9\n20240305,08:02:00,3\n20240305,08:03:00,4\n"
+            );
+            for text in [text.clone(), text.replace("20240305", "05.03.2024")] {
+                let t = read(&text).unwrap();
+                assert_eq!(
+                    t.series[0].values,
+                    [1.0, 3.0, 4.0],
+                    "{damaged}: {:?}",
+                    t.notes
+                );
+                assert_eq!(t.time[2] - t.time[0], 180.0, "{damaged}");
+            }
+        }
         // The same digits in a counter do not turn it into the time axis.
         let t = read("time_s,total\n0,20240305\n10,20240306\n").unwrap();
         assert_eq!(t.time, vec![0.0, 10.0]);

@@ -17,7 +17,9 @@ const UNIX_US_MIN: f64 = 1.0e14;
 const UNIX_NS_MIN: f64 = 1.0e17;
 /// Windows FILETIME (100 ns steps from 1601) and .NET ticks (100 ns steps from
 /// year 1), both limited to 1980 to 2100. Read as Unix nanoseconds the first
-/// would fall in 1973 to 1975 and the second in 1989 to 1991.
+/// would fall in 1973 to 1975, before any plant logged that way. The second
+/// would fall in 1989 to 1991 and does overlap: ticks are the likelier meaning
+/// by far, and the label says what the other one would be.
 const FILETIME_EPOCH_UNIX: f64 = -11_644_473_600.0;
 const FILETIME_RANGE: (f64, f64) = ticks_range(FILETIME_EPOCH_UNIX);
 const DOTNET_EPOCH_UNIX: f64 = -62_135_596_800.0;
@@ -537,7 +539,9 @@ impl NumericTime {
             Self::UnixMicroseconds => "Unix microseconds",
             Self::UnixMilliseconds => "Unix milliseconds",
             Self::WindowsFileTime => "Windows FILETIME (100 ns steps from 1601)",
-            Self::DotNetTicks => ".NET ticks (100 ns steps from year 1)",
+            Self::DotNetTicks => {
+                ".NET ticks (100 ns steps from year 1); as Unix nanoseconds they would be 1989 to 1991"
+            }
             Self::UnixSeconds => "Unix seconds",
             Self::ExcelDays => "Excel serial days",
             Self::ElapsedSeconds => "elapsed seconds, not calendar time",

@@ -118,7 +118,8 @@ day-first.
 from 1e14 microseconds and from 1e17 nanoseconds; 18-digit numbers that are
 1980 to 2100 as Windows FILETIME or .NET ticks are read as those; 25 569 to
 80 000 is Excel serial days; anything else is elapsed seconds. `notes` says
-which was chosen. `Table.time` is an `f64` in seconds, so it resolves about a
+which was chosen. One overlap remains: .NET ticks of today are also Unix
+nanoseconds from 1989 to 1991. They are read as ticks, and the note says so. `Table.time` is an `f64` in seconds, so it resolves about a
 quarter of a microsecond today: nanosecond stamps are rounded to that.
 
 **Order and repeats.** Rows are sorted by time (stable) and rows with the
