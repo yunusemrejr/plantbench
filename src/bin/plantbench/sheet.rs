@@ -228,26 +228,37 @@ fn x_axis(r: &Review) -> XAxis {
     }
 }
 
-/// The readings as a line, with the ones that a gap swallowed as missing.
+/// The readings as a line, with the ones that a gap swallowed as missing. They
+/// also hold the place of a gap before the first or after the last reading.
 fn line(r: &Review, signal: usize) -> LineSeries {
     let s = &r.signals[signal];
     let (mut x, mut y) = (Vec::new(), Vec::new());
     let mut gaps = r.gaps_of(signal).into_iter().peekable();
     let mut room = MAX_MISSING;
+    let mut lose = |gap: crate::review::Stretch, x: &mut Vec<f64>, y: &mut Vec<f64>| {
+        let interval = s.interval.unwrap_or(gap.length());
+        let steps = ((gap.length() / interval).round() as usize).clamp(2, room.max(2));
+        room = room.saturating_sub(steps);
+        let first = usize::from(!x.is_empty()); // the reading at 0 is there
+        let end = if gap.to >= r.to && s.time.last() != Some(&gap.to) {
+            steps + 1
+        } else {
+            steps
+        };
+        for k in first..end {
+            x.push(gap.from + gap.length() * k as f64 / steps as f64);
+            y.push(f64::NAN);
+        }
+    };
     for (&t, &v) in s.time.iter().zip(&s.value) {
         while let Some(gap) = gaps.next_if(|g| g.to <= t) {
-            let interval = s.interval.unwrap_or(gap.length());
-            let lost = ((gap.length() / interval).round() as usize)
-                .saturating_sub(1)
-                .clamp(1, room.max(1));
-            room = room.saturating_sub(lost);
-            for k in 1..=lost {
-                x.push(gap.from + gap.length() * k as f64 / (lost + 1) as f64);
-                y.push(f64::NAN);
-            }
+            lose(gap, &mut x, &mut y);
         }
         x.push(t);
         y.push(v);
+    }
+    for gap in gaps {
+        lose(gap, &mut x, &mut y);
     }
     LineSeries {
         name: s.name.clone(),
@@ -630,6 +641,51 @@ pub fn json(r: &Review, source: &Source) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use plantbench::table::{Series, Table as Data};
+
+    #[test]
+    fn charts_keep_the_place_of_a_gap_at_either_end() {
+        let n = 1000;
+        let part = |from: usize, to: usize| {
+            let v = |i: usize| (i as f64 / 9.0).sin() + (i * 7919 % 101) as f64 / 100.0;
+            (0..n)
+                .map(|i| if i >= from && i < to { v(i) } else { f64::NAN })
+                .collect()
+        };
+        let series = |name: &str, values| Series {
+            name: name.into(),
+            unit: String::new(),
+            values,
+        };
+        let review = crate::review::review(&Data {
+            time: (0..n).map(|i| i as f64 * 10.0).collect(),
+            series: vec![
+                series("whole", part(0, n)),
+                series("late", part(300, n)),
+                series("early", part(0, 600)),
+                series(
+                    "middle",
+                    [part(0, 400), part(500, n)].iter().fold(
+                        vec![f64::NAN; n],
+                        |all: Vec<f64>, p: &Vec<f64>| {
+                            all.iter()
+                                .zip(p)
+                                .map(|(a, b)| if a.is_finite() { *a } else { *b })
+                                .collect()
+                        },
+                    ),
+                ),
+            ],
+            notes: Vec::new(),
+        });
+        for (signal, missing) in [(0, 0), (1, 300), (2, 400), (3, 100)] {
+            let line = line(&review, signal);
+            assert_eq!(line.x.len(), n, "{}", line.name);
+            assert_eq!((line.x[0], line.x[n - 1]), (0.0, 9990.0), "{}", line.name);
+            assert_eq!(line.y.iter().filter(|v| v.is_nan()).count(), missing);
+            assert!(line.x.windows(2).all(|w| w[0] < w[1]));
+        }
+    }
 
     #[test]
     fn json_text_is_escaped() {

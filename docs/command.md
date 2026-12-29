@@ -29,9 +29,9 @@ so it also works by double-click or by dropping a file on it.
 
 | Finding | Level | Rule |
 | --- | --- | --- |
-| No values | Warning | the column has no usable number |
+| No values | Warning | a named column without any usable number; an empty column for remarks is ignored |
 | Gap | Warning | more than 3 usual intervals without a reading; also a signal that starts late or stops early |
-| Stuck | Warning | one value at least 30 times in a row, and 20 times longer than the signal usually holds one |
+| Stuck | Warning | one value at least 30 times in a row, and 20 times longer than the signal usually holds one; not zero or a lowest or highest value it returns to, where a machine rests |
 | Range limit | Warning | at least 1 % of the readings on the highest or lowest value, 10 times more than on the next one, reached gradually |
 | Spikes | Note | one or two readings, 10 times further from their neighbours than 95 % of the readings, after which the signal returns |
 | Drift | Note | medians of up to 48 blocks of time rise or fall almost without exception (Kendall's tau 0.85), along a straight line, by 3 times the scatter |
@@ -56,6 +56,8 @@ How a signal behaves decides which rules apply:
 
 ## What it cannot tell
 
+- A column of text is not a signal, so a tag that recorded only messages such as
+  `Bad Input` is not listed. Compare the signal count with what you asked for.
 - A clean result means that these patterns are absent, not that the readings are
   right. A transmitter with a wrong range passes every rule.
 - A swing slower than the recording looks like a drift. So does a real change of

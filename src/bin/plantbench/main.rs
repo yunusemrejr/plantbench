@@ -168,8 +168,8 @@ fn run(mut args: Args) -> Result<u8, String> {
     };
 
     let options = SeriesOptions {
-        columns: Vec::new(),
         day_month: args.day_month,
+        keep_empty: true,
         ..Default::default()
     };
     let mut table = read_series(&input, &options).map_err(|e| e.to_string())?;
@@ -187,6 +187,14 @@ fn run(mut args: Args) -> Result<u8, String> {
             }
         }
         table.series = wanted;
+    } else {
+        // An empty remarks column is no tag that failed.
+        table
+            .series
+            .retain(|s| s.values.iter().any(|v| v.is_finite()) || !is_remark(&s.name));
+        if table.series.is_empty() {
+            return Err(format!("{}: no column holds readings", input.display()));
+        }
     }
     if let Some(out) = &out {
         check_paths(&[&input], &[out])?;
@@ -220,6 +228,28 @@ fn run(mut args: Args) -> Result<u8, String> {
         }
     }
     Ok(u8::from(!review.issues.is_empty()))
+}
+
+/// Column names for free text, in the languages the reader knows.
+fn is_remark(name: &str) -> bool {
+    let name = name.trim().to_lowercase();
+    [
+        "comment",
+        "remark",
+        "note",
+        "description",
+        "message",
+        "text",
+        "operator",
+        "kommentar",
+        "bemerkung",
+        "yorum",
+        "açıklama",
+        "aciklama",
+        "not",
+    ]
+    .iter()
+    .any(|word| name == *word || name.strip_suffix('s') == Some(word))
 }
 
 fn summary(review: &review::Review, source: &sheet::Source, out: Option<&Path>) -> String {

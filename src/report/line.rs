@@ -77,8 +77,15 @@ pub(crate) fn svg(chart: &LineChart, width: f64, height: f64) -> String {
     let mut ymin = f64::INFINITY;
     let mut ymax = f64::NEG_INFINITY;
     let mut valid = false;
+    let (mut missing_from, mut missing_to) = (f64::INFINITY, f64::NEG_INFINITY);
     for s in &chart.series {
         for (&x, &y) in s.x.iter().zip(&s.y) {
+            // A missing sample has a place on the axis too. Without it a
+            // signal that stops early would fill the chart to its edge.
+            if x.is_finite() && !y.is_finite() {
+                missing_from = missing_from.min(x);
+                missing_to = missing_to.max(x);
+            }
             if x.is_finite() && y.is_finite() {
                 valid = true;
                 xmin = xmin.min(x);
@@ -110,6 +117,8 @@ pub(crate) fn svg(chart: &LineChart, width: f64, height: f64) -> String {
             (left + right) / 2.0
         );
     }
+    xmin = xmin.min(missing_from);
+    xmax = xmax.max(missing_to);
     for (v, _) in &chart.levels {
         if v.is_finite() {
             ymin = ymin.min(*v);
@@ -465,6 +474,43 @@ mod tests {
                 assert!((0.0..=360.0).contains(&value));
             }
         }
+    }
+    #[test]
+    fn missing_samples_at_the_ends_keep_their_place() {
+        let chart = |y: Vec<f64>| LineChart {
+            x_axis: XAxis::Number(String::new()),
+            series: vec![LineSeries {
+                x: (0..=10).map(f64::from).collect(),
+                y,
+                ..Default::default()
+            }],
+            spans: vec![crate::report::Span {
+                x0: 5.0,
+                x1: 10.0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let all = svg(&chart(vec![1.0; 11]), 720.0, 360.0);
+        let mut y = vec![1.0; 11];
+        y[6..].fill(f64::NAN);
+        let stopped = svg(&chart(y), 720.0, 360.0);
+        // The shaded second half covers the same width in both.
+        let shade = |svg: &str| {
+            let rect = svg
+                .split("<rect ")
+                .find(|r| r.contains("fill-opacity"))
+                .unwrap();
+            rect.split("width=\"")
+                .nth(1)
+                .unwrap()
+                .split('"')
+                .next()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(shade(&stopped), shade(&all));
+        assert!(stopped.contains("5 missing samples shown as gaps"));
     }
     #[test]
     fn million_points_are_small() {

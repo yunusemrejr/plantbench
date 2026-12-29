@@ -42,6 +42,10 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8(bytes.to_vec()).unwrap()
 }
 
+fn said_by(run: &Output) -> String {
+    text(&run.stdout) + &text(&run.stderr)
+}
+
 /// A sine with a little deterministic noise, one reading a minute.
 fn healthy(rows: u32) -> String {
     let mut out = String::from("time,TI-1 [degC]\n");
@@ -137,6 +141,44 @@ fn tags_select_signals_and_a_wrong_one_is_named() {
     assert_eq!(wrong.status.code(), Some(2));
     let error = text(&wrong.stderr);
     assert!(error.contains("\"C\"") && error.contains("A, B"), "{error}");
+}
+
+#[test]
+fn a_tag_that_recorded_nothing_is_reported() {
+    let dir = Folder::new("empty");
+    let text = healthy(300)
+        .replace('\n', ",,\n")
+        .replacen("],,", "],TI-2 [degC],Remarks", 1);
+    dir.write("a.csv", &text);
+    let run = dir.run(&["a.csv"]);
+    let said = said_by(&run);
+    assert_eq!(run.status.code(), Some(1), "{said}");
+    assert!(said.contains("TI-2 has no values"), "{said}");
+    assert!(
+        said.contains("1 thing to review in 2 signals"),
+        "an empty remarks column is fine: {said}"
+    );
+    let only = dir.run(&["a.csv", "--json", "--tag", "TI-2"]);
+    assert!(said_by(&only).contains("\"min\":null"));
+}
+
+#[test]
+fn a_signal_that_stops_early_is_shaded_to_the_end_of_its_chart() {
+    let dir = Folder::new("early");
+    let mut text = String::from("time_s,a,b\n");
+    for i in 0..1000 {
+        let v = f64::from(i).sin() + f64::from(i) % 7.0;
+        text += &if i < 600 {
+            format!("{i},{v:.3},{v:.3}\n")
+        } else {
+            format!("{i},{v:.3},\n")
+        };
+    }
+    dir.write("a.csv", &text);
+    dir.run(&["a.csv"]);
+    let html = dir.read("a.plantbench.html");
+    assert!(html.contains("b stopped 6 min 40 s before the end"));
+    assert!(html.contains("fill-opacity=\"0.12\""), "the gap is drawn");
 }
 
 #[test]

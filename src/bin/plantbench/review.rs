@@ -244,10 +244,15 @@ pub fn review(table: &Table) -> Review {
         if s.kind != Kind::Measurement {
             continue;
         }
-        if let Some(e) = stuck(s) {
+        let limit = limit(s);
+        let covered = match &limit {
+            Some(Evidence::Limit { value, .. }) => Some(*value),
+            _ => None,
+        };
+        if let Some(e) = stuck(s, covered) {
             found(Check::Stuck, e);
         }
-        if let Some(e) = limit(s) {
+        if let Some(e) = limit {
             found(Check::Limit, e);
         }
         if let Some(e) = spikes(s) {
@@ -412,8 +417,9 @@ fn shared_gaps(signals: &[Signal], from: f64, to: f64) -> Vec<Issue> {
 
 // ----- stuck, limits, spikes, drift -------------------------------------------
 
-/// Runs of one repeated value that are far longer than the others.
-fn stuck(s: &Signal) -> Option<Evidence> {
+/// Runs of one repeated value that are far longer than the others. `limit` is
+/// a value that is already reported as the end of the range.
+fn stuck(s: &Signal, limit: Option<f64>) -> Option<Evidence> {
     // (first index, length)
     let mut runs: Vec<(usize, usize)> = Vec::new();
     for (i, v) in s.value.iter().enumerate() {
@@ -452,9 +458,17 @@ fn stuck(s: &Signal) -> Option<Evidence> {
             };
             (stretch, s.value[start])
         })
-        // At the end of the range it is the limit that needs attention.
-        .filter(|(_, v)| *v != s.min && *v != s.max)
         .collect();
+    // The lowest or highest value is also where a machine rests: at zero, or at
+    // the same live zero every time it stops. Held once, it is a freeze.
+    let visits = |v: f64| stuck.iter().filter(|(_, w)| *w == v).count();
+    let rests = |v: f64| (v == s.min || v == s.max) && ((v == 0.0 && v == s.min) || visits(v) > 1);
+    let keep: Vec<bool> = stuck
+        .iter()
+        .map(|&(_, v)| limit != Some(v) && !rests(v))
+        .collect();
+    let mut keep = keep.into_iter();
+    stuck.retain(|_| keep.next().unwrap_or(false));
     stuck.sort_by(|a, b| a.0.from.total_cmp(&b.0.from));
     let usual = usual * s.interval.unwrap_or(0.0);
     (!stuck.is_empty()).then_some(Evidence::Stuck { runs: stuck, usual })
@@ -761,6 +775,13 @@ mod tests {
         assert_eq!(runs.len(), 1);
         assert_eq!((runs[0].0.length(), runs[0].1), (2990.0, held));
         assert!(*usual < 15.0);
+
+        // Frozen at a value the signal never had before or after.
+        for (from, to) in [(1200, 1300), (2900, N)] {
+            let mut extreme = healthy(1);
+            extreme[from..to].fill(100.0);
+            assert_eq!(found(extreme), [Check::Stuck], "{from}..{to}");
+        }
 
         let mut spiky = healthy(2);
         for i in [500, 1700, 1701, 2600] {
