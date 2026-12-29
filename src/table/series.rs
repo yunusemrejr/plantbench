@@ -1,9 +1,11 @@
 //! Time series from a plant CSV: one time axis, several named signals.
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use super::raw::{
-    is_missing_marker, parse_number, read_raw, Decimal, Notes, Raw, RawOptions, Result, TableError,
+    is_missing_marker, parse_number, read_grid, Decimal, Grid, Notes, RawOptions, Result,
+    TableError,
 };
 use super::time::{
     classify_numbers, date_order, parse_calendar, parse_time_of_day, DateOrder, NumericTime,
@@ -244,18 +246,18 @@ pub fn read_series(
     opts: &SeriesOptions,
 ) -> std::result::Result<Table, TableError> {
     let path = path.as_ref();
-    read_raw(path, &opts.raw)
-        .and_then(|raw| table_from_raw(&path.display().to_string(), &raw, opts))
+    read_grid(path, &opts.raw)
+        .and_then(|raw| table_from_grid(&path.display().to_string(), &raw, opts))
 }
 
 #[cfg(test)]
 pub(crate) fn read_series_bytes(bytes: &[u8], opts: &SeriesOptions) -> Result<Table> {
-    super::raw::raw_from_bytes("memory", bytes, &opts.raw)
-        .and_then(|raw| table_from_raw("memory", &raw, opts))
+    super::raw::grid_from_bytes("memory", bytes.to_vec(), &opts.raw)
+        .and_then(|raw| table_from_grid("memory", &raw, opts))
 }
 
-fn table_from_raw(label: &str, raw: &Raw, opts: &SeriesOptions) -> Result<Table> {
-    if raw.rows.is_empty() {
+fn table_from_grid(label: &str, raw: &Grid, opts: &SeriesOptions) -> Result<Table> {
+    if raw.height() == 0 {
         return Err(TableError::new(
             label,
             1,
@@ -283,13 +285,15 @@ fn table_from_raw(label: &str, raw: &Raw, opts: &SeriesOptions) -> Result<Table>
 
 struct Ctx<'a> {
     label: &'a str,
-    raw: &'a Raw,
+    raw: &'a Grid,
     comma: bool,
 }
 
 impl Ctx<'_> {
     fn column(&self, i: usize) -> Vec<&str> {
-        self.raw.rows.iter().map(|r| r[i].as_str()).collect()
+        (0..self.raw.height())
+            .map(|r| self.raw.cell(r, i))
+            .collect()
     }
 
     fn find(&self, name: &str) -> Result<usize> {
@@ -316,7 +320,7 @@ impl Ctx<'_> {
     }
 
     fn line(&self, row: usize) -> usize {
-        self.raw.row_lines[row]
+        self.raw.line(row)
     }
 }
 
@@ -444,28 +448,48 @@ fn find_time_source(ctx: &Ctx, opts: &SeriesOptions) -> Result<TimeSource> {
 
 /// Share of the cells that hold a value (not empty, `NA`, ...) and parse as numbers.
 fn numeric_share(cells: &[&str], comma: bool) -> f64 {
-    let filled: Vec<&&str> = cells.iter().filter(|c| !is_missing_marker(c)).collect();
-    if filled.is_empty() {
+    let (mut numbers, mut others) = (0usize, 0usize);
+    for cell in cells {
+        if parse_number(cell, comma).is_some() {
+            numbers += 1;
+        } else if !is_missing_marker(cell) {
+            others += 1;
+        }
+    }
+    if numbers == 0 {
         return 0.0;
     }
-    filled
-        .iter()
-        .filter(|c| parse_number(c, comma).is_some())
-        .count() as f64
-        / filled.len() as f64
+    numbers as f64 / (numbers + others) as f64
+}
+
+/// Whether a cell is a plain number too short to spell a date and a time. It
+/// saves trying every date form on every reading of every signal.
+fn is_short_number(cell: &str) -> bool {
+    let mut marks = 0;
+    cell.len() < 12
+        && cell.bytes().enumerate().all(|(i, b)| match b {
+            b'0'..=b'9' => true,
+            b'-' | b'+' => i == 0,
+            b'.' | b',' => {
+                marks += 1;
+                marks == 1
+            }
+            _ => false,
+        })
 }
 
 /// Share of the non-empty cells that parse as calendar dates in some order.
 fn calendar_share(cells: &[&str]) -> f64 {
-    let filled: Vec<&&str> = cells.iter().filter(|c| !c.is_empty()).collect();
-    if filled.is_empty() {
+    let filled = cells.iter().filter(|c| !c.is_empty()).count();
+    if filled == 0 {
         return 0.0;
     }
-    let hits = filled
+    let hits = cells
         .iter()
+        .filter(|c| !is_short_number(c))
         .filter(|c| parse_calendar(c, true).is_some() || parse_calendar(c, false).is_some())
         .count();
-    hits as f64 / filled.len() as f64
+    hits as f64 / filled as f64
 }
 
 fn is_calendar_column(cells: &[&str]) -> bool {
@@ -480,22 +504,22 @@ fn row_times(
     opts: &SeriesOptions,
     notes: &mut Notes,
 ) -> Result<Vec<Option<f64>>> {
-    let cells: Vec<String> = match *source {
-        TimeSource::Single(i) => ctx.column(i).iter().map(|c| c.to_string()).collect(),
+    let cells: Vec<Cow<str>> = match *source {
+        TimeSource::Single(i) => ctx.column(i).into_iter().map(Cow::Borrowed).collect(),
         TimeSource::Split { date, clock } => ctx
             .column(date)
             .iter()
             .zip(ctx.column(clock))
             .map(|(d, c)| {
                 if d.is_empty() || c.is_empty() {
-                    String::new()
+                    Cow::Borrowed("")
                 } else {
-                    format!("{d} {c}")
+                    Cow::Owned(format!("{d} {c}"))
                 }
             })
             .collect(),
     };
-    let refs: Vec<&str> = cells.iter().map(String::as_str).collect();
+    let refs: Vec<&str> = cells.iter().map(AsRef::as_ref).collect();
     let first_col = source.columns()[0] + 1;
     if is_calendar_column(&refs) {
         let day_first = decide_day_first(&refs, opts.day_month, notes);
@@ -777,10 +801,10 @@ fn build_wide(ctx: &Ctx, opts: &SeriesOptions, notes: &mut Notes) -> Result<Tabl
             .iter()
             .map(|&row| {
                 let good = match (quality, &rule) {
-                    (Some(q), Some(rule)) => rule.is_good(&ctx.raw.rows[row][q], ctx.comma),
+                    (Some(q), Some(rule)) => rule.is_good(ctx.raw.cell(row, q), ctx.comma),
                     _ => true,
                 };
-                let cell = &ctx.raw.rows[row][col];
+                let cell = ctx.raw.cell(row, col);
                 match read_cell(cell, ctx.comma) {
                     Reading::Value(_) if !good => {
                         tally.bad_quality += 1;
@@ -792,7 +816,7 @@ fn build_wide(ctx: &Ctx, opts: &SeriesOptions, notes: &mut Notes) -> Result<Tabl
                         tally.not_numbers += 1;
                         tally
                             .first_bad
-                            .get_or_insert_with(|| (ctx.line(row), cell.clone()));
+                            .get_or_insert_with(|| (ctx.line(row), cell.to_string()));
                         f64::NAN
                     }
                 }
@@ -866,7 +890,7 @@ fn build_long(
         let Some(t) = t.filter(|t| t.is_finite()) else {
             continue;
         };
-        let name = ctx.raw.rows[row][tag].as_str();
+        let name = ctx.raw.cell(row, tag);
         if name.is_empty() {
             continue;
         }
@@ -885,7 +909,7 @@ fn build_long(
             }
         };
         if let Some(u) = unit_col
-            .map(|u| ctx.raw.rows[row][u].as_str())
+            .map(|u| ctx.raw.cell(row, u))
             .filter(|u| !u.is_empty())
         {
             if series[k].unit.is_empty() {
@@ -900,10 +924,10 @@ fn build_long(
         }
         seen[k][i] = true;
         let good = match (global_quality, &rule) {
-            (Some(q), Some(rule)) => rule.is_good(&ctx.raw.rows[row][q], ctx.comma),
+            (Some(q), Some(rule)) => rule.is_good(ctx.raw.cell(row, q), ctx.comma),
             _ => true,
         };
-        let cell = &ctx.raw.rows[row][value];
+        let cell = ctx.raw.cell(row, value);
         series[k].values[i] = match read_cell(cell, ctx.comma) {
             Reading::Value(_) if !good => {
                 tallies[k].bad_quality += 1;
@@ -915,7 +939,7 @@ fn build_long(
                 tallies[k].not_numbers += 1;
                 tallies[k]
                     .first_bad
-                    .get_or_insert_with(|| (ctx.line(row), cell.clone()));
+                    .get_or_insert_with(|| (ctx.line(row), cell.to_string()));
                 f64::NAN
             }
         };
@@ -1096,6 +1120,91 @@ mod tests {
             .median_step(),
             None
         );
+    }
+
+    /// Damage real files a few bytes at a time. Whatever is left must be read
+    /// into consistent tables or refused; the reader may never panic.
+    #[test]
+    fn damaged_files_never_panic_or_break_the_table() {
+        let files: [&[u8]; 8] = [
+            include_bytes!("../../tests/data/quality.csv"),
+            include_bytes!("../../tests/data/long_two_tags.csv"),
+            include_bytes!("../../tests/data/junk_above_header.csv"),
+            include_bytes!("../../tests/data/enc_utf16le.csv"),
+            include_bytes!("../../tests/data/enc_cp1252.csv"),
+            include_bytes!("../../tests/data/delim_semicolon.csv"),
+            include_bytes!("../../tests/data/date_time_split.csv"),
+            b"sep=;\r\ntime;\"a \"\"x\"\"\";b\r\n0;1,5;\"q\r\nr\"\r\n1;2,5;  \" z \" \r\n",
+        ];
+        let bits: [&[u8]; 12] = [
+            b"\"",
+            b"\"\"",
+            b",",
+            b";",
+            b"\n",
+            b"\r\n",
+            b"\r",
+            b"\xc2\xa0",
+            b"\xff",
+            b"\0",
+            b"1e5",
+            b"\xc3\xa9",
+        ];
+        // xorshift: the same damage on every run.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        for round in 0..20_000 {
+            let mut bytes = files[round % files.len()].to_vec();
+            for _ in 0..1 + below(6) {
+                let at = below(bytes.len() + 1);
+                match below(3) {
+                    0 => drop(bytes.drain(at..(at + below(12)).min(bytes.len()))),
+                    1 if at < bytes.len() => bytes[at] = below(256) as u8,
+                    _ => drop(bytes.splice(at..at, bits[below(bits.len())].iter().copied())),
+                }
+            }
+            let opts = SeriesOptions::default();
+            let Ok(t) = read_series_bytes(&bytes, &opts) else {
+                continue;
+            };
+            let ascending = t.time.windows(2).all(|w| w[0] < w[1]);
+            let aligned = t.series.iter().all(|s| s.values.len() == t.time.len());
+            assert!(ascending && aligned && !t.is_empty(), "round {round}");
+        }
+    }
+
+    #[test]
+    fn short_numbers_are_never_dates() {
+        for text in [
+            "0",
+            "-12.5",
+            "+3",
+            "12,5",
+            "1234567.891",
+            "12345678901",
+            ".",
+            "20240305",
+        ] {
+            assert!(is_short_number(text), "{text}");
+            assert_eq!(parse_calendar(text, true), None, "{text}");
+            assert_eq!(parse_calendar(text, false), None, "{text}");
+        }
+        for text in [
+            "05.03.24",
+            "2024-3-5",
+            "1-2",
+            "5/3/24",
+            "202403050800",
+            "1e5",
+            "é",
+        ] {
+            assert!(!is_short_number(text), "{text}");
+        }
     }
 
     #[test]
