@@ -66,7 +66,7 @@ pub enum LaunchMode {
     Error(String),
 }
 
-/// Resolve arguments (including argv[0]) or ask for a file or `demo`.
+/// Resolve arguments (including `argv[0]`) or ask for a file or `demo`.
 pub fn resolve_input<I, S>(args: I, intro: &str) -> LaunchMode
 where
     I: IntoIterator<Item = S>,

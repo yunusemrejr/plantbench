@@ -31,6 +31,30 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
+  # Cargo.toml promises this version to every tool that depends on the crate.
+  minimum-rust:
+    name: builds with the Rust version in Cargo.toml
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - id: version
+        run: sed -n 's/^rust-version = "\(.*\)"/version=\1/p' Cargo.toml >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.version.outputs.version }}
+      - run: cargo test --locked
+  docs:
+    name: API docs and the published gallery are current
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo doc --locked --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+      # README links to docs/demo.html as what the gallery example writes.
+      - run: cargo run --locked --example gallery -- "$RUNNER_TEMP/gallery.html"
+      - run: cmp "$RUNNER_TEMP/gallery.html" docs/demo.html
   sanitize:
     name: C and C++ kernels under ASan + UBSan
     runs-on: ubuntu-24.04
