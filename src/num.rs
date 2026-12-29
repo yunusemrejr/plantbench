@@ -493,7 +493,8 @@ pub struct TheilSenFit {
 }
 
 /// Scratch length, in `f64`, that [`theil_sen`] and [`theil_sen_xy`] need
-/// for `n` points. This is `n + n*(n-1)/2`, quadratic in the sample size.
+/// for `n` points: `n + n*(n-1)/2` up to 64 points and `max(2080, 12*n)` above,
+/// where the median slope is selected without listing every slope.
 pub fn theil_sen_scratch_len(n: usize) -> Result<usize> {
     scratch_len("Theil-Sen scratch", unsafe { plb_theil_sen_scratch(n) })
 }
@@ -873,6 +874,28 @@ mod tests {
             theil_sen_scratch_len(usize::MAX / 2),
             Err(Error::Overflow("Theil-Sen scratch"))
         );
+    }
+
+    #[test]
+    fn theil_sen_reads_a_day_of_seconds() {
+        // One reading a second for a day is 3.7 billion pairs: 30 GB if listed.
+        let n = 86_400usize;
+        assert_eq!(theil_sen_scratch_len(n).unwrap(), 12 * n);
+        let y: Vec<f64> = (0..n)
+            .map(|i| match i % 7 {
+                0 => f64::NAN,
+                1 => 500.0, // a stuck reading every seven seconds
+                k => 20.0 + 1e-4 * i as f64 + 0.1 * k as f64,
+            })
+            .collect();
+        let fit = theil_sen(&y).unwrap();
+        assert!((fit.slope - 1e-4).abs() < 1e-7, "{fit:?}");
+        assert_eq!(fit.points, finite_count(&y));
+        let x: Vec<f64> = (0..n).map(|i| 1.7e9 + i as f64).collect();
+        let timed = theil_sen_xy(&x, &y).unwrap();
+        assert!((timed.slope - fit.slope).abs() < 1e-12, "{timed:?}");
+        let trend = mann_kendall(&y).unwrap();
+        assert_eq!(trend.trend, Trend::Increasing);
     }
 
     #[test]

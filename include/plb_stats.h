@@ -38,13 +38,14 @@
  *   x == NULL is valid only where documented (plb_theil_sen index mode).
  * - Memory must not alias: input arrays, output arrays and scratch must not
  *   overlap each other (plb_kmeans_1d writes centroids only after reading x).
- * - Deterministic: same inputs, same outputs, bit for bit. No randomness;
- *   no threading. Loops run in fixed input order.
+ * - Deterministic: same inputs, same outputs, bit for bit. No threading.
+ *   Loops run in fixed input order. Theil–Sen samples slopes with a fixed
+ *   sequence, which decides how fast it finds the median, not which one.
  * - Size limits: element counts are size_t. Where a count is squared
  *   (Theil–Sen pairs, Mann–Kendall S) the kernels stay exact below ~2^26
- *   elements; above that pair counts exceed what double holds exactly and
- *   results lose precision, so helpers return SIZE_MAX and the functions
- *   return PLB_ERR_ARG once overflow would occur.
+ *   elements; above that pair counts exceed what double holds exactly. The
+ *   Theil–Sen helper then returns SIZE_MAX. Mann–Kendall keeps S exact in 64
+ *   bits and returns PLB_ERR_ARG once that would overflow.
  * - Status codes are ints; 0 == PLB_OK means the output is valid.
  */
 #ifndef PLB_STATS_H
@@ -173,15 +174,21 @@ int plb_linreg(const double *x, const double *y, size_t n, plb_linfit *out);
  * the medians: a = median(y) - b * median(x), over points where both are
  * finite. x == NULL means index mode (x_i = i, the usual case for a
  * time-indexed sensor series). Pairs with equal x are skipped.
- * scratch_n >= plb_theil_sen_scratch(n); O(n^2) slopes. */
+ * Up to 64 points every slope is listed and sorted. Beyond that the median is
+ * selected by counting inversions, in O(n log n) expected time; it is the
+ * median of all slopes to within the rounding of one slope, as long as the
+ * non-zero values of one input are within about 1e150 of each other. Beyond
+ * that PLB_ERR_ARG can be returned.
+ * scratch_n >= plb_theil_sen_scratch(n). */
 typedef struct {
     double slope;
     double intercept;
     size_t n;         /* points used                            */
 } plb_senfit;
 
-/* Doubles needed by plb_theil_sen for n points: n + n*(n-1)/2
- * (medians plus every pairwise slope). SIZE_MAX on overflow. */
+/* Doubles needed by plb_theil_sen for n points: n + n*(n-1)/2 up to n = 64
+ * (medians plus every pairwise slope), then the larger of that maximum, 2080,
+ * and 12*n. Never less than for fewer points. SIZE_MAX above 2^26 points. */
 size_t plb_theil_sen_scratch(size_t n);
 
 int plb_theil_sen(const double *x, const double *y, size_t n,
@@ -217,7 +224,8 @@ int plb_kmeans_1d(const double *x, size_t n, size_t k, size_t max_iter,
  * callers should flag small samples as weak evidence. Needs at least 3
  * finite values (PLB_ERR_NODATA otherwise); returns PLB_ERR_ARG when the
  * pair count would overflow the 64-bit S accumulator.
- * scratch_n >= plb_mann_kendall_scratch(n): 2*n. S is O(m^2). */
+ * scratch_n >= plb_mann_kendall_scratch(n): 2*n. S comes from the inversions
+ * a merge sort counts, O(m log m). */
 typedef struct {
     int64_t s;        /* Mann–Kendall statistic                  */
     size_t n;         /* finite samples used                     */

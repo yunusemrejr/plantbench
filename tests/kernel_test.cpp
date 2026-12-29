@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -741,7 +742,145 @@ void test_stats_mann_kendall() {
     CHECK(plb_mann_kendall(nullptr, 5, &r, s.data(), s.size()) == PLB_ERR_NULL);
 }
 
+// Deterministic values for the long-series tests: xorshift64.
+struct Sequence {
+    std::uint64_t state;
+    std::uint64_t next() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        return state;
+    }
+    double unit() { return double(next() >> 11) / 9007199254740992.0; }
+};
+
+// The median of every pairwise slope, listed and sorted.
+bool median_of_all_slopes(const double* x, const std::vector<double>& y, double& median) {
+    std::vector<double> slopes;
+    for (std::size_t i = 0; i < y.size(); ++i) {
+        const double xi = x ? x[i] : double(i);
+        if (!std::isfinite(xi) || !std::isfinite(y[i])) continue;
+        for (std::size_t j = i + 1; j < y.size(); ++j) {
+            const double xj = x ? x[j] : double(j);
+            if (!std::isfinite(xj) || !std::isfinite(y[j]) || xj == xi) continue;
+            slopes.push_back((y[j] - y[i]) / (xj - xi));
+        }
+    }
+    if (slopes.empty()) return false;
+    std::sort(slopes.begin(), slopes.end());
+    const std::size_t m = slopes.size();
+    const double low = slopes[(m - 1) / 2];
+    median = low + 0.5 * (slopes[m / 2] - low);
+    return true;
+}
+
+// Above 64 points Theil-Sen selects the median slope instead of listing them
+// all. It must find the same one, whatever the ties, gaps and repeated times.
+void test_stats_long_theil_sen() {
+    CHECK(plb_theil_sen_scratch(64) == 64 + 64 * 63 / 2);
+    CHECK(plb_theil_sen_scratch(1000) == 12000);
+    CHECK(plb_theil_sen_scratch((std::size_t(1) << 26) + 1) == SIZE_MAX);
+    for (std::size_t n = 1; n < 300; ++n)
+        CHECK(plb_theil_sen_scratch(n) <= plb_theil_sen_scratch(n + 1));
+
+    Sequence rnd{0x9E3779B97F4A7C15ULL};
+    for (int round = 0; round < 420; ++round) {
+        const std::size_t n = 60 + rnd.next() % 240;
+        const double slope = (rnd.unit() - 0.5) * std::pow(10.0, double(rnd.next() % 9) - 4.0);
+        std::vector<double> x(n), y(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            const double t = double(i);
+            switch (round % 6) {
+                case 0: x[i] = 1.7e9 + 0.1 * t; break;         // Unix time, 10 Hz
+                case 1: x[i] = double(rnd.next() % 5); break;  // few distinct x
+                case 2: x[i] = 1000.0 * rnd.unit(); break;     // unsorted
+                case 3: x[i] = std::floor(t / 3.0); break;     // three readings each
+                default: x[i] = t; break;
+            }
+            switch (round % 7) {
+                case 0: y[i] = slope * t + rnd.unit(); break;
+                case 1: y[i] = std::round(20.0 * rnd.unit()) / 10.0; break;  // quantised
+                case 2: y[i] = slope * t; break;                // all slopes nearly equal
+                case 3: y[i] = double(rnd.next() % 2); break;   // half of them zero
+                case 4: y[i] = t < 80.0 ? 1.0 : 2.0; break;     // one step
+                case 5: y[i] = 1.0 / (rnd.unit() - 0.5); break; // wild
+                default: y[i] = 5.0; break;                     // constant
+            }
+            if (rnd.next() % 40 == 0) y[i] = kNaN;
+            if (rnd.next() % 60 == 0) x[i] = kNaN;
+        }
+        const double* px = round % 4 == 3 ? nullptr : x.data();
+        double want = 0.0;
+        CHECK(median_of_all_slopes(px, y, want));
+        plb_senfit fit{};
+        auto s = scratch_of(plb_theil_sen_scratch(n));
+        CHECK(plb_theil_sen(px, y.data(), n, &fit, s.data(), s.size()) == PLB_OK);
+        // Relative to the slope itself, so small slopes are held to it too.
+        CHECK(std::fabs(fit.slope - want) <= 1e-15 * std::fabs(want));
+    }
+
+    // 20,000 points: the full list would be 1.6 GB.
+    std::vector<double> y(20000);
+    for (std::size_t i = 0; i < y.size(); ++i)
+        y[i] = 0.25 * double(i) + (i % 10 == 0 ? 1e6 : double(i % 3) - 1.0);
+    plb_senfit fit{};
+    auto s = scratch_of(plb_theil_sen_scratch(y.size()));
+    CHECK(plb_theil_sen(nullptr, y.data(), y.size(), &fit, s.data(), s.size()) == PLB_OK);
+    CHECK_NEAR(fit.slope, 0.25, 1e-6);
+    CHECK(fit.n == y.size());
+
+    // Values at the ends of the range of a double, where a product or its
+    // rounding error would underflow or a difference overflow.
+    for (const double unit : {1e-323, 1e-310, 1e-200, 1e200, 1.7e306}) {
+        for (const double step : {1e-300, 1e-150, 1.0, 1e150}) {
+            for (const std::size_t mod : {67, 101}) {
+                std::vector<double> x(100), v(100);
+                for (std::size_t i = 0; i < x.size(); ++i) {
+                    x[i] = double(i) * step;
+                    v[i] = double((mod == 67 ? i * i : i * i * i) % mod) * unit;
+                }
+                double want = 0.0;
+                CHECK(median_of_all_slopes(x.data(), v, want));
+                if (!std::isfinite(want) || std::fabs(want) < 1e-290) continue;
+                plb_senfit f{};
+                auto w = scratch_of(plb_theil_sen_scratch(100));
+                CHECK(plb_theil_sen(x.data(), v.data(), 100, &f, w.data(), w.size()) == PLB_OK);
+                CHECK(std::fabs(f.slope - want) <= 1e-15 * std::fabs(want));
+            }
+        }
+    }
+
+    // Every x equal, and values that no common scale can hold: a status.
+    std::vector<double> same(200, 7.0), mixed(200);
+    for (std::size_t i = 0; i < mixed.size(); ++i)
+        mixed[i] = i % 2 ? 1.7e308 * rnd.unit() : 1e-300 * rnd.unit();
+    auto h = scratch_of(plb_theil_sen_scratch(200));
+    CHECK(plb_theil_sen(same.data(), mixed.data(), 200, &fit, h.data(), h.size()) ==
+          PLB_ERR_DEGEN);
+    CHECK(plb_theil_sen(nullptr, mixed.data(), 200, &fit, h.data(), h.size()) == PLB_ERR_ARG);
+}
+
+// S from the merge sort against the definition, pair by pair.
+void test_stats_long_mann_kendall() {
+    Sequence rnd{0xD1B54A32D192ED03ULL};
+    for (int round = 0; round < 200; ++round) {
+        const std::size_t n = 3 + rnd.next() % 200;
+        const std::uint64_t levels = round % 3 == 0 ? 4 : 1000000;
+        std::vector<double> v(n);
+        for (double& value : v) value = double(rnd.next() % levels);
+        std::int64_t want = 0;
+        for (std::size_t i = 0; i < n; ++i)
+            for (std::size_t j = i + 1; j < n; ++j) want += (v[j] > v[i]) - (v[j] < v[i]);
+        plb_mann_kendall_result r{};
+        auto s = scratch_of(plb_mann_kendall_scratch(n));
+        CHECK(plb_mann_kendall(v.data(), n, &r, s.data(), s.size()) == PLB_OK);
+        CHECK(r.s == want);
+    }
+}
+
 void test_stats() {
+    test_stats_long_theil_sen();
+    test_stats_long_mann_kendall();
     test_stats_counts_and_moments();
     test_stats_order();
     test_stats_association();
