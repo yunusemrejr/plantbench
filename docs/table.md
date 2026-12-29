@@ -91,10 +91,20 @@ columns named Date and Time).
 | Day.month.year | `05.03.2024 08:00:00` |
 | Year/month/day | `2024/03/05 08:00:00` |
 | Day/month or month/day | `25/03/2024`, `03/25/2024`, `05-03-24` |
+| Month name | `05-Mar-24 08:00:00` (AVEVA PI), `5 March 2024 08:00`, `Mar 5, 2024 8:00 AM` |
+| No separators | `20240305T080000Z`, `20240305 080000`, `20240305080000`, `202403050800` |
 | 12-hour clock | `03/25/2024 08:00:00 AM` |
 | Unix seconds, milliseconds | `1709625600`, `1709625600000` |
+| Unix microseconds, nanoseconds | `1709625600000000`, `1709625600000000000` (InfluxDB) |
+| Windows FILETIME, .NET ticks | `133540992000000000`, `638452224000000000` |
 | Excel serial days | `45356.3333` |
 | Elapsed seconds | `0`, `10`, `20` |
+
+Month names are read in English, German and Turkish, short or full, in any
+case (`Mär`, `Mrz`, `Şub`, `KASIM`). Every calendar form may end in `Z`, `UTC`,
+`GMT` or an offset such as `+03:00`. `24:00:00` is midnight at the end of the
+day. Eight digits alone (`20240305`) are a date only in a column named Date
+beside a Time column, because a counter can hold the same digits.
 
 **Day/month order** is decided per column. One date with a number above 12
 settles the whole column. If every date is ambiguous (`03/04/2024`), the order
@@ -104,13 +114,19 @@ day-first on a tie; a note says which was chosen. Override with
 day-first.
 
 **Plain numbers as time** are told apart by their size over the whole column:
-12 or more digits is Unix milliseconds; 1980 to 2100 as seconds is Unix
-seconds; 25 569 to 80 000 is Excel serial days; anything else is elapsed
-seconds.
+1980 to 2100 as seconds is Unix seconds; from 1e11 it is Unix milliseconds,
+from 1e14 microseconds and from 1e17 nanoseconds; 18-digit numbers that are
+1980 to 2100 as Windows FILETIME or .NET ticks are read as those; 25 569 to
+80 000 is Excel serial days; anything else is elapsed seconds. `notes` says
+which was chosen. `Table.time` is an `f64` in seconds, so it resolves about a
+quarter of a microsecond today: nanosecond stamps are rounded to that.
 
 **Order and repeats.** Rows are sorted by time (stable) and rows with the
 same time keep the last one; both are counted in `notes`. Rows whose time
-cannot be read are skipped and counted.
+cannot be read are skipped and counted. When the file steps back one hour into
+an hour it already recorded, as a local clock does at the end of daylight
+saving time, a note says so: the first pass is overwritten where times repeat.
+Export in UTC to keep both.
 
 **Quality column.** `quality_column`, else a column called `quality`,
 `status`, `flag` or `qc`, else `<signal>_quality` for that signal. It is not

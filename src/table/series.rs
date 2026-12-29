@@ -6,7 +6,8 @@ use super::raw::{
     is_missing_marker, parse_number, read_raw, Decimal, Notes, Raw, RawOptions, Result, TableError,
 };
 use super::time::{
-    classify_numbers, date_order, parse_calendar, parse_time_of_day, DateOrder, NumericTime,
+    classify_numbers, date_order, format_timestamp, parse_calendar, parse_compact_date,
+    parse_time_of_day, DateOrder, NumericTime,
 };
 
 /// Largest grid [`Table::resample`] will build.
@@ -219,9 +220,11 @@ impl Table {
 /// with a tag column and a value column) are told apart from the header
 /// names. The time column may hold ISO 8601 text, `dd.mm.yyyy HH:MM:SS`,
 /// `dd/mm/yyyy` or `mm/dd/yyyy` (read per column, see [`DayMonth`]),
-/// `yyyy/mm/dd`, 12-hour times with AM/PM, Unix seconds or milliseconds,
-/// Excel serial days or elapsed seconds, or a Date and a Time column that are
-/// joined. Rows are sorted by time and rows sharing a time keep the last one;
+/// `yyyy/mm/dd`, month names (`05-Mar-24`), 12-hour times with AM/PM, Unix
+/// seconds down to nanoseconds, Windows FILETIME, Excel serial days or elapsed
+/// seconds, or a Date and a Time column that are joined; see
+/// [`parse_timestamp`](crate::table::parse_timestamp). Rows are sorted by time
+/// and rows sharing a time keep the last one;
 /// both are noted. Cells that are not numbers become `NaN` and are counted in
 /// the notes. A quality column turns bad readings into `NaN`: numbers of 192
 /// and above are good (OPC DA), a column holding only 0 and 1 is read as
@@ -404,7 +407,10 @@ fn find_time_source(ctx: &Ctx, opts: &SeriesOptions) -> Result<TimeSource> {
         let times_only = clocks
             .iter()
             .all(|c| c.is_empty() || (c.contains(':') && parse_time_of_day(c).is_some()));
-        if times_only && is_calendar_column(&ctx.column(date)) {
+        let dates = ctx.column(date);
+        // Eight digits are a date here, because the column is named as one.
+        let compact = |c: &&str| c.is_empty() || parse_compact_date(c).is_some();
+        if times_only && (is_calendar_column(&dates) || dates.iter().all(compact)) {
             return Ok(TimeSource::Split { date, clock });
         }
     }
@@ -570,6 +576,54 @@ fn decide_day_first(cells: &[&str], forced: DayMonth, notes: &mut Notes) -> bool
     day_first
 }
 
+/// The time at which a local clock was set back one hour, if the rows show it:
+/// time runs forward except for one step (two in a recording that spans two
+/// autumns) back to an hour that was already recorded. `times` is in file order.
+fn clock_set_back(times: &[f64]) -> Option<f64> {
+    const HOUR: f64 = 3600.0;
+    let mut forward: Vec<f64> = Vec::new();
+    // Index of the first reading after each backward step.
+    let mut back: Vec<usize> = Vec::new();
+    for (i, w) in times.windows(2).enumerate() {
+        if w[1] > w[0] {
+            forward.push(w[1] - w[0]);
+        } else if w[1] < w[0] {
+            back.push(i + 1);
+        }
+    }
+    if back.is_empty() || back.len() > 2 || forward.is_empty() || times[0] < 0.0 {
+        return None;
+    }
+    let mid = forward.len() / 2;
+    let step = *forward.select_nth_unstable_by(mid, f64::total_cmp).1;
+    let hour_twice = |&i: &usize| {
+        let (from, to) = (times[i - 1], times[i]);
+        // 02:59 is followed by 02:00: with the usual step the jump is one hour.
+        let one_hour = step < HOUR && (from - to + step - HOUR).abs() <= step.max(1.0);
+        // Two swapped rows also step back. A repeated hour has a run of
+        // readings on both sides of the step.
+        let first_pass = times[..i].iter().rev().take_while(|&&t| t >= to);
+        let second_pass = times[i..].iter().take_while(|&&t| t <= from);
+        one_hour && first_pass.take(2).count() == 2 && second_pass.take(2).count() == 2
+    };
+    back.iter().all(hour_twice).then(|| times[back[0]])
+}
+
+fn note_clock_set_back(times: &[Option<f64>], notes: &mut Notes) {
+    let times: Vec<f64> = times
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|t| t.is_finite())
+        .collect();
+    if let Some(from) = clock_set_back(&times) {
+        notes.add(format!(
+            "the clock goes back one hour at {} (end of daylight saving time?); that hour was recorded twice and only its second pass is kept where times repeat. Export in UTC to keep both",
+            format_timestamp(from)
+        ));
+    }
+}
+
 /// Rows with a time, stably sorted by it; of rows sharing a time the last
 /// wins. Returns the row indices in order and their times.
 fn order_rows(times: &[Option<f64>], notes: &mut Notes) -> (Vec<usize>, Vec<f64>) {
@@ -590,6 +644,7 @@ fn order_rows(times: &[Option<f64>], notes: &mut Notes) -> (Vec<usize>, Vec<f64>
         notes.add(format!(
             "{unsorted} rows were out of time order; sorted by time"
         ));
+        note_clock_set_back(times, notes);
         valid.sort_by(|a, b| a.0.total_cmp(&b.0));
     }
     let mut rows: Vec<usize> = Vec::with_capacity(valid.len());
@@ -852,6 +907,7 @@ fn build_long(
     }
     if axis.windows(2).any(|w| w[1] < w[0]) {
         notes.add("rows were out of time order; sorted by time");
+        note_clock_set_back(&times, notes);
     }
     axis.sort_by(f64::total_cmp);
     axis.dedup();
@@ -1069,6 +1125,56 @@ mod tests {
         assert!((t.time[0] - 1_709_625_600.0).abs() < 1e-3);
         let t = read("timestamp,v\n1709625600000,1\n1709625610000,2\n").unwrap();
         assert_eq!(t.time[1] - t.time[0], 10.0);
+    }
+
+    #[test]
+    fn eight_digit_dates_need_a_date_column() {
+        let t = read("Date,Time,v\n20240305,08:00:00,1\n20240305,08:01:00,2\n").unwrap();
+        assert_eq!(t.time, vec![1_709_625_600.0, 1_709_625_660.0]);
+        // The same digits in a counter do not turn it into the time axis.
+        let t = read("time_s,total\n0,20240305\n10,20240306\n").unwrap();
+        assert_eq!(t.time, vec![0.0, 10.0]);
+        assert_eq!(t.series[0].values, vec![20_240_305.0, 20_240_306.0]);
+    }
+
+    #[test]
+    fn a_repeated_autumn_hour_is_explained() {
+        let quarter = |h: u32, m: u32| format!("2024-10-27 {h:02}:{m:02}:00");
+        let mut wide = String::from("time,v\n");
+        let mut long = String::from("time,tag,value\n");
+        let hours = [(1, 0), (2, 100), (2, 200), (3, 300)];
+        for (h, base) in hours {
+            for q in 0..4 {
+                wide += &format!("{},{}\n", quarter(h, q * 15), base + q);
+                for tag in ["a", "b"] {
+                    long += &format!("{},{tag},{}\n", quarter(h, q * 15), base + q);
+                }
+            }
+        }
+        for text in [wide, long] {
+            let t = read(&text).unwrap();
+            assert_eq!(t.len(), 12);
+            assert_eq!(t.series[0].values[4], 200.0, "second pass kept");
+            let note = t.notes.iter().find(|n| n.contains("daylight saving"));
+            assert!(
+                note.unwrap().contains("2024-10-27 02:00:00"),
+                "{:?}",
+                t.notes
+            );
+        }
+        // Rows that are merely shuffled, or go back by another amount, are not.
+        for text in [
+            "time,v\n2024-10-27 02:00:00,1\n2024-10-27 04:00:00,2\n2024-10-27 01:00:00,3\n",
+            "time,v\n0,1\n60,2\n30,3\n90,4\n",
+            "time,v\n0,1\n1800,2\n5400,3\n3600,4\n7200,5\n9000,6\n",
+        ] {
+            let t = read(text).unwrap();
+            assert!(
+                !t.notes.iter().any(|n| n.contains("daylight")),
+                "{:?}",
+                t.notes
+            );
+        }
     }
 
     #[test]
