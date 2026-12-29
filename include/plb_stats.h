@@ -176,8 +176,9 @@ int plb_linreg(const double *x, const double *y, size_t n, plb_linfit *out);
  * time-indexed sensor series). Pairs with equal x are skipped.
  * Up to 64 points every slope is listed and sorted. Beyond that the median is
  * selected by counting inversions, in O(n log n) expected time; it is the
- * median of all slopes to within the rounding of one slope. PLB_ERR_ARG when
- * the values are so large that their differences overflow.
+ * median of all slopes to within the rounding of one slope, as long as the
+ * non-zero values of one input are within about 1e150 of each other. Beyond
+ * that PLB_ERR_ARG can be returned.
  * scratch_n >= plb_theil_sen_scratch(n). */
 typedef struct {
     double slope;

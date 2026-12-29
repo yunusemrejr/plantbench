@@ -829,13 +829,35 @@ void test_stats_long_theil_sen() {
     CHECK_NEAR(fit.slope, 0.25, 1e-6);
     CHECK(fit.n == y.size());
 
-    // Every x equal, and values whose differences overflow: a status, no hang.
-    std::vector<double> same(200, 7.0), huge(200);
-    for (std::size_t i = 0; i < huge.size(); ++i) huge[i] = (2.0 * rnd.unit() - 1.0) * 1.7e308;
+    // Values at the ends of the range of a double, where a product or its
+    // rounding error would underflow or a difference overflow.
+    for (const double unit : {1e-323, 1e-310, 1e-200, 1e200, 1.7e306}) {
+        for (const double step : {1e-300, 1e-150, 1.0, 1e150}) {
+            for (const std::size_t mod : {67, 101}) {
+                std::vector<double> x(100), v(100);
+                for (std::size_t i = 0; i < x.size(); ++i) {
+                    x[i] = double(i) * step;
+                    v[i] = double((mod == 67 ? i * i : i * i * i) % mod) * unit;
+                }
+                double want = 0.0;
+                CHECK(median_of_all_slopes(x.data(), v, want));
+                if (!std::isfinite(want) || std::fabs(want) < 1e-290) continue;
+                plb_senfit f{};
+                auto w = scratch_of(plb_theil_sen_scratch(100));
+                CHECK(plb_theil_sen(x.data(), v.data(), 100, &f, w.data(), w.size()) == PLB_OK);
+                CHECK(std::fabs(f.slope - want) <= 1e-15 * std::fabs(want));
+            }
+        }
+    }
+
+    // Every x equal, and values that no common scale can hold: a status.
+    std::vector<double> same(200, 7.0), mixed(200);
+    for (std::size_t i = 0; i < mixed.size(); ++i)
+        mixed[i] = i % 2 ? 1.7e308 * rnd.unit() : 1e-300 * rnd.unit();
     auto h = scratch_of(plb_theil_sen_scratch(200));
-    CHECK(plb_theil_sen(same.data(), huge.data(), 200, &fit, h.data(), h.size()) == PLB_ERR_DEGEN);
-    const int status = plb_theil_sen(nullptr, huge.data(), 200, &fit, h.data(), h.size());
-    CHECK(status == PLB_OK || status == PLB_ERR_ARG);
+    CHECK(plb_theil_sen(same.data(), mixed.data(), 200, &fit, h.data(), h.size()) ==
+          PLB_ERR_DEGEN);
+    CHECK(plb_theil_sen(nullptr, mixed.data(), 200, &fit, h.data(), h.size()) == PLB_ERR_ARG);
 }
 
 // S from the merge sort against the definition, pair by pair.

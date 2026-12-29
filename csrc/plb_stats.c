@@ -9,6 +9,7 @@
  */
 #include "plb_stats.h"
 
+#include <float.h>  /* DBL_MIN */
 #include <limits.h> /* INT_MAX */
 #include <math.h>
 #include <stdlib.h> /* qsort */
@@ -699,7 +700,7 @@ static int plb_sen_select(const plb_sen_space *s, uint64_t total, uint64_t k,
         }
         memcpy(s->work[0], s->by_low, s->m * sizeof(plb_point));
         (void)plb_sort_by_key(s->work[0], s->work[1], s->m, high, &up_to, &pick);
-        if (up_to != inside || pick.have == 0) return PLB_ERR_ARG; /* overflow */
+        if (up_to != inside || pick.have == 0) return PLB_ERR_ARG; /* out of range */
         v = plb_merge_sort(s->slope, (double *)s->work[0], pick.have, &below);
         if (pick.want == 0) {
             *value = v[k - first];
@@ -775,6 +776,17 @@ static int plb_sen_all_pairs(const double *x, const double *y, size_t n,
     return PLB_OK;
 }
 
+/* The power of two that brings a largest magnitude of `top` to about 2^aim,
+ * or 0 when it lies between 2^low and 2^400, where the selection needs no
+ * scaling. */
+static int plb_sen_shift(double top, int low, int aim)
+{
+    int e;
+    if (top == 0.0) return 0;
+    (void)frexp(top, &e);
+    return (e >= low && e <= 400) ? 0 : aim - e;
+}
+
 /* The median slope of m > PLB_SEN_SMALL points without listing every slope. */
 static int plb_sen_by_selection(const double *x, const double *y, size_t n,
                                 size_t m, double *scratch, double *slope)
@@ -782,9 +794,9 @@ static int plb_sen_by_selection(const double *x, const double *y, size_t n,
     plb_sen_space s;
     plb_point *p = (plb_point *)(void *)scratch;
     uint64_t total, ignored;
-    double middle = 0.0, next = NAN, unused;
+    double middle = 0.0, next = NAN, unused, top_x = 0.0, top_y = 0.0;
     size_t i, j = 0;
-    int st;
+    int st, shift_x, shift_y;
     s.m = m;
     s.by_x = p;
     s.by_low = p + m;
@@ -798,6 +810,8 @@ static int plb_sen_by_selection(const double *x, const double *y, size_t n,
         if (!plb_is_finite(xi) || !plb_is_finite(y[i])) continue;
         s.work[0][j].x = xi;
         s.work[0][j].y = y[i];
+        if (fabs(xi) > top_x) top_x = fabs(xi);
+        if (fabs(y[i]) > top_y) top_y = fabs(y[i]);
         ++j;
     }
     p = plb_sort_by_key(s.work[0], s.work[1], m, -INFINITY, &ignored, NULL);
@@ -813,12 +827,31 @@ static int plb_sen_by_selection(const double *x, const double *y, size_t n,
         total -= (uint64_t)(j - i) * (uint64_t)(j - i - 1) / 2u;
     }
     if (total == 0) return PLB_ERR_DEGEN;
+    /* Exact comparison needs room below the products t*x for their rounding
+     * errors, and room above for differences. Powers of two change no digit of
+     * a slope, so data near either end of the range of a double is moved to
+     * its middle and the slope moved back. */
+    shift_x = plb_sen_shift(top_x, -20, 0);
+    shift_y = plb_sen_shift(top_y, -400, 400);
+    if (shift_x != 0 || shift_y != 0) {
+        for (j = 0; j < m; ++j) {
+            const plb_point was = p[j];
+            plb_point *now = &p[j];
+            now->x = ldexp(was.x, shift_x);
+            now->y = ldexp(was.y, shift_y);
+            /* Moving down can lose a value that is tiny beside the largest. */
+            if ((shift_x < 0 && was.x != 0.0 && fabs(now->x) < DBL_MIN) ||
+                (shift_y < 0 && was.y != 0.0 && fabs(now->y) < DBL_MIN)) {
+                return PLB_ERR_ARG;
+            }
+        }
+    }
     st = plb_sen_select(&s, total, (total - 1) / 2u, &middle, &next);
     if (st == PLB_OK && total % 2u == 0) { /* the mean of the middle two */
         if (isnan(next)) st = plb_sen_select(&s, total, total / 2u, &next, &unused);
         middle += 0.5 * (next - middle);
     }
-    if (st == PLB_OK) *slope = middle;
+    if (st == PLB_OK) *slope = ldexp(middle, shift_x - shift_y);
     return st;
 }
 
