@@ -167,7 +167,8 @@ Words are read under every setting: text starting with *good*
 **Which columns become signals.** With `columns` empty: every column, except
 the time, quality and key columns, where at least half the values are
 numbers. With `columns` set: exactly those, in that order. A missing column
-name is an error that lists the columns found.
+name is an error that lists the columns found. A named column without any value
+is left out unless `keep_empty` is set; it then comes back as all `NaN`.
 
 `SeriesOptions`: `raw`, `columns`, `time_column`, `date_column`,
 `time_of_day_column`, `day_month`, `quality_column`, `quality_codes`,

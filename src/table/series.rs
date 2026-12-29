@@ -85,6 +85,10 @@ pub struct SeriesOptions {
     /// value. Detected from names like `tag`, `name` and `value` when unset.
     pub tag_column: Option<String>,
     pub value_column: Option<String>,
+    /// Wide layout: also return named columns that hold no value at all, as
+    /// signals of only `NaN`. They are left out otherwise, although a tag that
+    /// recorded nothing may be just what a check of the file is after.
+    pub keep_empty: bool,
 }
 
 /// One signal on the table's time axis.
@@ -919,6 +923,13 @@ fn quality_columns(ctx: &Ctx, opts: &SeriesOptions) -> Result<(Option<usize>, Ve
     Ok((global, own))
 }
 
+/// A column with a header of its own and no value. A trailing delimiter makes a
+/// column too, but the reader had to name that one.
+fn is_named_and_empty(ctx: &Ctx, i: usize) -> bool {
+    ctx.raw.headers[i] != format!("column {}", i + 1)
+        && ctx.column(i).iter().all(|c| is_missing_marker(c))
+}
+
 fn build_wide(ctx: &Ctx, opts: &SeriesOptions, notes: &mut Notes) -> Result<Table> {
     let source = find_time_source(ctx, opts)?;
     let times = row_times(ctx, &source, opts, notes)?;
@@ -944,7 +955,9 @@ fn build_wide(ctx: &Ctx, opts: &SeriesOptions, notes: &mut Notes) -> Result<Tabl
         taken.extend(&quality_cols);
         (0..ctx.raw.headers.len())
             .filter(|i| {
-                !taken.contains(i) && numeric_share(&ctx.column(*i), ctx.comma) >= SIGNAL_SHARE
+                !taken.contains(i)
+                    && (numeric_share(&ctx.column(*i), ctx.comma) >= SIGNAL_SHARE
+                        || (opts.keep_empty && is_named_and_empty(ctx, *i)))
             })
             .collect()
     } else {
@@ -1391,6 +1404,25 @@ mod tests {
         let t = read("time_s,a,a_status_code\n0,1,0\n1,3,2147483648\n").unwrap();
         assert_eq!(t.series.len(), 1);
         assert!(t.series[0].values[0] == 1.0 && t.series[0].values[1].is_nan());
+    }
+
+    #[test]
+    fn empty_columns_are_returned_on_request() {
+        let text = b"time,a,b [bar],\n2024-03-05 08:00:00,1,,\n2024-03-05 08:01:00,2,NA,\n";
+        let names = |keep_empty| {
+            let opts = SeriesOptions {
+                keep_empty,
+                ..Default::default()
+            };
+            let t = read_series_bytes(text, &opts).unwrap();
+            let names: Vec<String> = t.series.iter().map(|s| s.name.clone()).collect();
+            (names, t)
+        };
+        assert_eq!(names(false).0, ["a"]);
+        let (names, t) = names(true);
+        assert_eq!(names, ["a", "b"], "the unnamed last column is no signal");
+        assert_eq!(t.series[1].unit, "bar");
+        assert!(t.series[1].values.iter().all(|v| v.is_nan()));
     }
 
     #[test]
