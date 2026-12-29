@@ -41,6 +41,14 @@ for note in &table.notes {
   are skipped and listed in `notes`. The header is the first line with the
   field count that most lines share.
 * Decimal mark: comma or dot, from the data (`71,5` against `71.5`).
+* Quoted values may contain delimiters, doubled quotes and line breaks. An
+  operator comment of several lines stays one cell of one row, and a header
+  such as `"Flow<line break>(m3/h)"` reads as `Flow (m3/h)`. A stray quote
+  must not hide rows, so lines are joined only if the quote closes within 64
+  lines, none of them could be a record of its own, and the result has as many
+  fields as its neighbours. A line could be a record when it has a timestamp or
+  numbers in the same places, or all the fields of one. Otherwise only the line
+  with the quote is skipped and noted.
 * Rows with too few or too many fields are padded or cut and noted; blank
   lines and lines of only delimiters are ignored. `row_lines[i]` is the line
   of file that row `i` came from.
@@ -206,12 +214,13 @@ Fields are 0 where there is no place (for example a bad resample step).
 
 ## Not done on purpose
 
-* Quoted fields that contain line breaks are not joined; such a row is
-  skipped and noted.
 * A time zone name in text (`CET`) is not understood; use an ISO offset or
   convert beforehand.
-* The whole file is read into memory. Files of a few hundred megabytes work;
-  a tool that expects more should cut the file first.
+* The whole file is read into memory. `read_series` needs about three to four
+  times the size of the file at its peak (165 MB for 50 MB with 20 signals),
+  most of it the text and the finished table. `read_raw` returns a `String` per
+  cell and needs about nine times. A tool that expects more than memory allows
+  should cut the file first.
 
 ## Spreadsheet exports
 

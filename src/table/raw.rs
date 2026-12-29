@@ -9,6 +9,9 @@ pub(crate) type Result<T> = std::result::Result<T, TableError>;
 
 /// Longest run of notes kept; the rest are summarised in one closing note.
 const MAX_NOTES: usize = 50;
+/// Most lines one quoted value may continue over. A quote that is still open
+/// after that is damage, and must not swallow the rest of the file.
+const MAX_JOINED_LINES: usize = 64;
 
 /// A problem that stops a file from being read, with the place it was found.
 ///
@@ -192,24 +195,116 @@ pub struct Raw {
 /// # Ok::<(), plantbench::table::TableError>(())
 /// ```
 pub fn read_raw(path: impl AsRef<Path>, opts: &RawOptions) -> std::result::Result<Raw, TableError> {
-    let path = path.as_ref();
+    read_grid(path.as_ref(), opts).map(Grid::into_raw)
+}
+
+/// Read a file into a [`Grid`], the compact form [`Raw`] is made from.
+pub(crate) fn read_grid(path: &Path, opts: &RawOptions) -> Result<Grid> {
     let label = path.display().to_string();
     let bytes = std::fs::read(path)
         .map_err(|e| TableError::new(&label, 0, 0, "a readable file", e.to_string()))?;
-    raw_from_bytes(&label, &bytes, opts)
+    grid_from_bytes(&label, bytes, opts)
 }
 
-pub(crate) fn raw_from_bytes(label: &str, bytes: &[u8], opts: &RawOptions) -> Result<Raw> {
-    if bytes.is_empty() {
-        return Err(TableError::new(
-            label,
-            1,
-            1,
-            "a header line",
-            "an empty file",
-        ));
+/// Where one cell is: a byte range counted from the start of its row, or, when
+/// `len` is [`REWRITTEN`], an index into [`Grid::rewritten`].
+#[derive(Clone, Copy)]
+struct Span {
+    start: u32,
+    len: u32,
+}
+
+const REWRITTEN: u32 = u32::MAX;
+
+/// One record of the file. It can cover several lines.
+struct Record {
+    /// Byte offset of its first line in the text.
+    start: usize,
+    /// Physical line number (1-based) of that line.
+    line: usize,
+    /// Index of its first cell.
+    cell: usize,
+    /// Number of cells, or `None` when the quoting cannot be read.
+    count: Option<u32>,
+}
+
+/// A table as text, holding the file once and eight bytes per cell. A `String`
+/// per cell would cost 24 bytes before its text, and an allocation.
+pub(crate) struct Grid {
+    text: String,
+    pub(crate) headers: Vec<String>,
+    cells: Vec<Span>,
+    /// Cells whose value is not a slice of the text: `""` stands for one quote.
+    rewritten: Vec<String>,
+    rows: Vec<Record>,
+    delimiter: Delimiter,
+    encoding: Encoding,
+    pub(crate) decimal: Decimal,
+    pub(crate) notes: Vec<String>,
+}
+
+impl Grid {
+    /// Number of data rows.
+    pub(crate) fn height(&self) -> usize {
+        self.rows.len()
     }
-    let encoding = opts.encoding.unwrap_or_else(|| detect_encoding(bytes));
+
+    /// The cell's text; empty where a short row has no such cell.
+    pub(crate) fn cell(&self, row: usize, column: usize) -> &str {
+        let row = &self.rows[row];
+        if column >= row.count.unwrap_or(0) as usize {
+            return "";
+        }
+        span_text(
+            &self.text,
+            &self.rewritten,
+            row.start,
+            self.cells[row.cell + column],
+        )
+    }
+
+    /// Physical line number of a data row.
+    pub(crate) fn line(&self, row: usize) -> usize {
+        self.rows[row].line
+    }
+
+    fn into_raw(self) -> Raw {
+        let width = self.headers.len();
+        let rows = (0..self.height())
+            .map(|r| (0..width).map(|c| self.cell(r, c).to_string()).collect())
+            .collect();
+        Raw {
+            rows,
+            row_lines: self.rows.iter().map(|r| r.line).collect(),
+            headers: self.headers,
+            delimiter: self.delimiter,
+            encoding: self.encoding,
+            decimal: self.decimal,
+            notes: self.notes,
+        }
+    }
+}
+
+fn span_text<'a>(text: &'a str, rewritten: &'a [String], base: usize, span: Span) -> &'a str {
+    let start = span.start as usize;
+    if span.len == REWRITTEN {
+        &rewritten[start]
+    } else {
+        &text[base + start..base + start + span.len as usize]
+    }
+}
+
+#[cfg(test)]
+fn raw_from_bytes(label: &str, bytes: &[u8], opts: &RawOptions) -> Result<Raw> {
+    grid_from_bytes(label, bytes.to_vec(), opts).map(Grid::into_raw)
+}
+
+pub(crate) fn grid_from_bytes(label: &str, bytes: Vec<u8>, opts: &RawOptions) -> Result<Grid> {
+    let no_header = |found: &str| TableError::new(label, 1, 1, "a header line", found);
+    if bytes.is_empty() {
+        return Err(no_header("an empty file"));
+    }
+    let encoding = opts.encoding.unwrap_or_else(|| detect_encoding(&bytes));
     let utf16 = matches!(encoding, Encoding::Utf16Le | Encoding::Utf16Be);
     if !utf16 && bytes.iter().take(8192).any(|&b| b == 0) {
         return Err(TableError::new(
@@ -223,141 +318,186 @@ pub(crate) fn raw_from_bytes(label: &str, bytes: &[u8], opts: &RawOptions) -> Re
     let text = decode(bytes, encoding);
 
     // Legacy loggers sometimes use bare CR. Keep physical row numbers for CRLF.
-    let eol = if text.contains('\n') { '\n' } else { '\r' };
-    let lines: Vec<(usize, &str)> = text
-        .split(eol)
-        .enumerate()
-        .map(|(i, l)| (i + 1, l.trim_end_matches('\r')))
-        .filter(|(n, l)| *n > opts.skip_rows && !l.trim().is_empty())
-        .collect();
-    if lines.is_empty() {
-        return Err(TableError::new(
-            label,
-            1,
-            1,
-            "a header line",
-            "no text lines",
-        ));
-    }
+    let eol = if text.contains('\n') { b'\n' } else { b'\r' };
+    let lines = Lines {
+        text: &text,
+        eol,
+        at: 0,
+        number: 0,
+    };
+    let mut lines = lines.filter(|l| l.number > opts.skip_rows && !l.text(&text).trim().is_empty());
+    let sample: Vec<Line> = lines.by_ref().take(51).collect();
+    let Some(&first) = sample.first() else {
+        return Err(no_header("no text lines"));
+    };
 
     // Excel can put a delimiter directive before the actual header. Never
     // infer it from data rows, and let explicit caller options take priority.
-    let directive = lines.first().and_then(|(_, line)| {
-        let (key, value) = line.split_once('=')?;
-        if !key.trim().eq_ignore_ascii_case("sep") {
-            return None;
-        }
-        match value {
-            "," => Some(Delimiter::Comma),
-            ";" => Some(Delimiter::Semicolon),
-            "\t" => Some(Delimiter::Tab),
-            "|" => Some(Delimiter::Pipe),
-            _ => None,
-        }
-    });
-    let lines = &lines[usize::from(directive.is_some())..];
+    let directive = delimiter_directive(first.text(&text));
+    let skip = usize::from(directive.is_some());
     let delimiter = opts.delimiter.or(directive).unwrap_or_else(|| {
-        let sample: Vec<&str> = lines.iter().take(50).map(|(_, l)| *l).collect();
+        let sample: Vec<&str> = sample.iter().take(50).map(|l| l.text(&text)).collect();
         sniff_delimiter(&sample)
     });
-    let dch = delimiter.as_char();
-    let parsed: Vec<(usize, &str, Option<Vec<String>>)> = lines
-        .iter()
-        .map(|&(n, l)| (n, l, split_record(l, dch)))
-        .filter(|(_, _, f)| f.as_ref().is_none_or(|f| f.iter().any(|c| !c.is_empty())))
-        .collect();
 
-    if parsed.is_empty() {
+    let mut parser = Parser {
+        text: &text,
+        eol,
+        delimiter: delimiter.as_char() as u8,
+        cells: Vec::new(),
+        rewritten: Vec::new(),
+        records: Vec::new(),
+        joined: Vec::new(),
+    };
+    // Every cell ends at a delimiter or a line end, so this is enough.
+    let ends = text
+        .bytes()
+        .filter(|&b| b == parser.delimiter || b == eol)
+        .count();
+    parser.cells.reserve_exact(ends + 1);
+    if let Some(line) = parser.run(sample.into_iter().skip(skip).chain(lines)) {
         return Err(TableError::new(
             label,
+            line,
             1,
-            1,
-            "a header line",
-            "only empty cells",
+            "lines shorter than 4 GB",
+            "a longer one",
         ));
     }
-    let header_idx = find_header(&parsed).ok_or_else(|| {
-        let (n, l, _) = &parsed[0];
+    let Parser {
+        cells,
+        rewritten,
+        mut records,
+        joined,
+        ..
+    } = parser;
+    if records.is_empty() {
+        return Err(no_header("only empty cells"));
+    }
+
+    let line_text = |r: &Record| {
+        let rest = &text[r.start..];
+        let line = rest.split(char::from(eol)).next().unwrap_or(rest);
+        clip(line.trim_end_matches('\r'))
+    };
+    let header = find_header(&records).ok_or_else(|| {
+        let r = &records[0];
         TableError::new(
             label,
-            *n,
+            r.line,
             1,
             "a header line",
-            format!("an unreadable line: {}", clip(l)),
+            format!("an unreadable line: {}", line_text(r)),
         )
     })?;
 
     let mut notes = Notes::new();
-    for (n, l, _) in &parsed[..header_idx] {
-        notes.add(format!("line {n}: skipped above the header: {}", clip(l)));
+    for r in &records[..header] {
+        notes.add(format!(
+            "line {}: skipped above the header: {}",
+            r.line,
+            line_text(r)
+        ));
     }
-    let mut records = parsed.into_iter().skip(header_idx);
-    let (header_line, _, header_fields) = records.next().expect("header index was selected");
-    let headers = clean_headers(header_fields.unwrap_or_default());
+    let header_line = records[header].line;
+    let names = {
+        let r = &records[header];
+        let span = |i: usize| span_text(&text, &rewritten, r.start, cells[r.cell + i]);
+        (0..r.count.unwrap_or(0) as usize)
+            .map(|i| one_line(span(i), eol))
+            .collect()
+    };
+    let headers = clean_headers(names);
     let width = headers.len();
+    records.drain(..=header);
 
-    let mut rows = Vec::with_capacity(records.len());
-    let mut row_lines = Vec::with_capacity(records.len());
-    for (n, l, fields) in records {
-        let Some(mut fields) = fields else {
-            notes.add(format!(
-                "line {n}: skipped, a quoted value is not closed: {}",
-                clip(l)
-            ));
-            continue;
-        };
-        if fields.len() != width {
-            let only_empty_extra =
-                fields.len() > width && fields[width..].iter().all(String::is_empty);
-            if !only_empty_extra {
-                notes.add(format!(
-                    "line {n}: {} fields where the header at line {header_line} has {width}; {}",
-                    fields.len(),
-                    if fields.len() < width {
-                        "missing cells left empty"
-                    } else {
-                        "extra cells dropped"
-                    }
-                ));
-            }
-            fields.resize(width, String::new());
-        }
-        rows.push(fields);
-        row_lines.push(n);
+    let joined: Vec<usize> = joined.into_iter().filter(|&l| l > header_line).collect();
+    if let Some(first) = joined.first() {
+        notes.add(format!(
+            "records with a line break inside a quoted value: {} (first at line {first}); each read as one row",
+            joined.len()
+        ));
     }
+    records.retain(|r| {
+        let Some(count) = r.count else {
+            notes.add(format!(
+                "line {}: skipped, a quoted value is not closed: {}",
+                r.line,
+                line_text(r)
+            ));
+            return false;
+        };
+        let count = count as usize;
+        let extra_is_empty = || {
+            (width..count)
+                .all(|i| span_text(&text, &rewritten, r.start, cells[r.cell + i]).is_empty())
+        };
+        if count < width || (count > width && !extra_is_empty()) {
+            notes.add(format!(
+                "line {}: {count} fields where the header at line {header_line} has {width}; {}",
+                r.line,
+                if count < width {
+                    "missing cells left empty"
+                } else {
+                    "extra cells dropped"
+                }
+            ));
+        }
+        true
+    });
 
-    let decimal = opts
-        .decimal
-        .unwrap_or_else(|| sniff_decimal(&rows, delimiter));
-    Ok(Raw {
+    let mut grid = Grid {
+        text,
         headers,
-        rows,
-        row_lines,
+        cells,
+        rewritten,
+        rows: records,
         delimiter,
         encoding,
-        decimal,
+        decimal: Decimal::Dot,
         notes: notes.finish(),
-    })
+    };
+    grid.decimal = opts.decimal.unwrap_or_else(|| sniff_decimal(&grid));
+    Ok(grid)
 }
 
-/// Index of the header among the parsed lines: the first line with the field
-/// count that most lines share (earliest on a tie), so a few junk lines above
-/// the table do not become the header.
-fn find_header(parsed: &[(usize, &str, Option<Vec<String>>)]) -> Option<usize> {
-    // field count -> (lines with that count, index of the first such line)
-    let mut seen: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
-    for (i, (_, _, fields)) in parsed.iter().enumerate() {
-        if let Some(f) = fields {
-            if f.len() >= 2 {
-                seen.entry(f.len()).or_insert((0, i)).0 += 1;
-            }
+/// The delimiter named by a first line such as `sep=;`.
+fn delimiter_directive(line: &str) -> Option<Delimiter> {
+    let (key, value) = line.split_once('=')?;
+    if !key.trim().eq_ignore_ascii_case("sep") {
+        return None;
+    }
+    match value {
+        "," => Some(Delimiter::Comma),
+        ";" => Some(Delimiter::Semicolon),
+        "\t" => Some(Delimiter::Tab),
+        "|" => Some(Delimiter::Pipe),
+        _ => None,
+    }
+}
+
+/// Index of the header among the records: the first one with the field count
+/// that most of them share (earliest on a tie), so a few junk lines above the
+/// table do not become the header.
+fn find_header(records: &[Record]) -> Option<usize> {
+    // field count -> (records with that count, index of the first of them)
+    let mut seen: BTreeMap<u32, (usize, usize)> = BTreeMap::new();
+    for (i, r) in records.iter().enumerate() {
+        if let Some(count) = r.count.filter(|&c| c >= 2) {
+            seen.entry(count).or_insert((0, i)).0 += 1;
         }
     }
     let best = seen
         .values()
         .max_by_key(|&&(count, first)| (count, std::cmp::Reverse(first)))
         .map(|&(_, first)| first);
-    best.or_else(|| parsed.iter().position(|(_, _, f)| f.is_some()))
+    best.or_else(|| records.iter().position(|r| r.count.is_some()))
+}
+
+/// A header written over several lines in its cell, on one line.
+fn one_line(name: &str, eol: u8) -> String {
+    let lines: Vec<&str> = name.split(char::from(eol)).map(str::trim).collect();
+    lines.join(" ")
 }
 
 fn clean_headers(fields: Vec<String>) -> Vec<String> {
@@ -432,28 +572,31 @@ fn detect_encoding(bytes: &[u8]) -> Encoding {
     }
 }
 
-fn decode(bytes: &[u8], encoding: Encoding) -> String {
+fn decode(mut bytes: Vec<u8>, encoding: Encoding) -> String {
     match encoding {
         Encoding::Utf8 => {
-            let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-            String::from_utf8_lossy(body).into_owned()
+            if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                bytes.drain(..3);
+            }
+            // The usual case keeps the buffer instead of copying the file.
+            String::from_utf8(bytes)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
         }
         Encoding::Cp1252 => bytes.iter().map(|&b| cp1252_char(b)).collect(),
         Encoding::Utf16Le | Encoding::Utf16Be => {
             let le = encoding == Encoding::Utf16Le;
             let bom: &[u8] = if le { &[0xFF, 0xFE] } else { &[0xFE, 0xFF] };
-            let body = bytes.strip_prefix(bom).unwrap_or(bytes);
-            let units: Vec<u16> = body
-                .chunks_exact(2)
-                .map(|p| {
-                    if le {
-                        u16::from_le_bytes([p[0], p[1]])
-                    } else {
-                        u16::from_be_bytes([p[0], p[1]])
-                    }
-                })
-                .collect();
-            String::from_utf16_lossy(&units)
+            let body = bytes.strip_prefix(bom).unwrap_or(&bytes);
+            let units = body.chunks_exact(2).map(|p| {
+                if le {
+                    u16::from_le_bytes([p[0], p[1]])
+                } else {
+                    u16::from_be_bytes([p[0], p[1]])
+                }
+            });
+            char::decode_utf16(units)
+                .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+                .collect()
         }
     }
 }
@@ -538,52 +681,326 @@ fn count_outside_quotes(line: &str, delim: char) -> usize {
     count
 }
 
-/// Split one line into trimmed fields, honouring double quotes and `""`.
-/// `None` when a quote is never closed or text follows a closing quote.
-fn split_record(line: &str, delim: char) -> Option<Vec<String>> {
-    let mut fields = Vec::new();
-    let mut field = String::new();
-    let mut chars = line.chars().peekable();
-    let mut in_quotes = false;
-    let mut closed = false;
-    while let Some(c) = chars.next() {
-        if in_quotes {
-            if c != '"' {
-                field.push(c);
-            } else if chars.peek() == Some(&'"') {
-                chars.next();
-                field.push('"');
+/// One physical line, without its line end.
+#[derive(Clone, Copy)]
+struct Line {
+    start: usize,
+    end: usize,
+    /// 1-based.
+    number: usize,
+}
+
+impl Line {
+    fn text(self, text: &str) -> &str {
+        text[self.start..self.end].trim_end_matches('\r')
+    }
+}
+
+struct Lines<'a> {
+    text: &'a str,
+    eol: u8,
+    at: usize,
+    number: usize,
+}
+
+impl Iterator for Lines<'_> {
+    type Item = Line;
+
+    fn next(&mut self) -> Option<Line> {
+        let rest = self.text.as_bytes().get(self.at..)?;
+        let start = self.at;
+        let end = rest
+            .iter()
+            .position(|&b| b == self.eol)
+            .map_or(self.text.len(), |i| start + i);
+        self.at = end + 1;
+        self.number += 1;
+        Some(Line {
+            start,
+            end,
+            number: self.number,
+        })
+    }
+}
+
+/// How reading the fields of one record ended.
+enum Split {
+    /// All fields read. `end` is the byte after the record's last line.
+    Closed { end: usize },
+    /// The end of the last line was reached inside quotes.
+    Open,
+    /// Text follows a closing quote.
+    Broken,
+}
+
+/// Turns lines into records and cells.
+struct Parser<'a> {
+    text: &'a str,
+    eol: u8,
+    delimiter: u8,
+    cells: Vec<Span>,
+    rewritten: Vec<String>,
+    records: Vec<Record>,
+    /// First line of each record that covers several.
+    joined: Vec<usize>,
+}
+
+impl Parser<'_> {
+    /// Read every line. Returns the number of a line too long to address.
+    fn run(&mut self, lines: impl Iterator<Item = Line>) -> Option<usize> {
+        // Lines up to this byte were taken into a record that spans lines.
+        let mut taken = 0;
+        for line in lines {
+            if line.start < taken {
+                continue;
+            }
+            if line.end - line.start >= REWRITTEN as usize {
+                return Some(line.number);
+            }
+            let (cell, spare) = (self.cells.len(), self.rewritten.len());
+            let mut split = self.fields(line, line.end);
+            if matches!(split, Split::Open) {
+                // The cells read so far stand before the open quote.
+                let before = self.cells.len() - cell;
+                self.undo(cell, spare);
+                split = self.join(line, before);
+                if let Split::Closed { end } = split {
+                    taken = end;
+                }
+            }
+            let count = match split {
+                Split::Closed { .. } => Some((self.cells.len() - cell) as u32),
+                Split::Open | Split::Broken => {
+                    self.undo(cell, spare);
+                    None
+                }
+            };
+            let empty = |&s: &Span| span_text(self.text, &self.rewritten, line.start, s).is_empty();
+            if count.is_some() && self.cells[cell..].iter().all(empty) {
+                self.undo(cell, spare);
+                continue;
+            }
+            self.records.push(Record {
+                start: line.start,
+                line: line.number,
+                cell,
+                count,
+            });
+        }
+        None
+    }
+
+    fn undo(&mut self, cells: usize, rewritten: usize) {
+        self.cells.truncate(cells);
+        self.rewritten.truncate(rewritten);
+    }
+
+    /// Read a record whose quoted value runs past the end of `line`.
+    ///
+    /// A stray quote looks the same at first, and joining on it would hide
+    /// rows. So the lines are joined only if the quote closes, no line it runs
+    /// over could be a record of its own, and the result has as many fields as
+    /// a neighbour. Otherwise `line` alone is reported as damaged. `before` is
+    /// the number of cells in front of the open quote.
+    fn join(&mut self, line: Line, before: usize) -> Split {
+        let mut following = Lines {
+            text: self.text,
+            eol: self.eol,
+            at: line.end + 1,
+            number: line.number,
+        };
+        let limit = following
+            .by_ref()
+            .take(MAX_JOINED_LINES)
+            .last()
+            .map_or(line.end, |l| l.end);
+        if limit - line.start >= REWRITTEN as usize {
+            return Split::Open;
+        }
+        let cell = self.cells.len();
+        let Split::Closed { end } = self.fields(line, limit) else {
+            return Split::Open;
+        };
+        let count = self.cells.len() - cell;
+        let forms: Vec<Form> = self.cells[cell..cell + before]
+            .iter()
+            .map(|&s| Form::of(span_text(self.text, &self.rewritten, line.start, s)))
+            .collect();
+
+        let mut next = None;
+        for l in (Lines {
+            text: self.text,
+            eol: self.eol,
+            at: line.end + 1,
+            number: line.number,
+        }) {
+            let text = l.text(self.text);
+            if l.start >= end {
+                if text.trim().is_empty() {
+                    continue;
+                }
+                next = Some(l);
+                break;
+            }
+            let fields: Vec<Form> = text
+                .split(char::from(self.delimiter))
+                .map(Form::of)
+                .collect();
+            // With the quote in the first cell, the line that closes it holds
+            // all the other cells and has to look complete.
+            let whole = fields.len() >= count && !(before == 0 && l.end >= end);
+            if could_be_record(&forms, &fields, whole) {
+                return Split::Open;
+            }
+        }
+        let previous = self.records.iter().rev().find_map(|r| r.count);
+        let following = next.and_then(|l| {
+            let (cells, spare) = (self.cells.len(), self.rewritten.len());
+            let split = self.fields(l, l.end);
+            let count = (self.cells.len() - cells) as u32;
+            self.undo(cells, spare);
+            matches!(split, Split::Closed { .. }).then_some(count)
+        });
+        let fits = |n: Option<u32>| n == Some(count as u32);
+        if (previous.is_some() || following.is_some()) && !fits(previous) && !fits(following) {
+            return Split::Open;
+        }
+        self.joined.push(line.number);
+        Split::Closed { end }
+    }
+
+    /// Append the trimmed fields of the record starting at `line`, honouring
+    /// double quotes and `""`. Quoted text may continue up to byte `limit`.
+    fn fields(&mut self, line: Line, limit: usize) -> Split {
+        let bytes = self.text.as_bytes();
+        let base = line.start;
+        let mut at = base;
+        loop {
+            // An unquoted field ends at the delimiter or the end of its line.
+            let from = at;
+            let mut quote = None;
+            while at < limit {
+                let b = bytes[at];
+                if b == self.delimiter || b == self.eol {
+                    break;
+                }
+                if b == b'"' && self.text[from..at].trim().is_empty() {
+                    quote = Some(at + 1);
+                    break;
+                }
+                at += 1;
+            }
+            if let Some(open) = quote {
+                let mut doubled = false;
+                at = open;
+                let close = loop {
+                    match bytes[at..limit].iter().position(|&b| b == b'"') {
+                        None => return Split::Open,
+                        Some(i) if bytes[at + i + 1..limit].first() == Some(&b'"') => {
+                            doubled = true;
+                            at += i + 2;
+                        }
+                        Some(i) => break at + i,
+                    }
+                };
+                at = close + 1;
+                while at < limit && bytes[at] != self.delimiter && bytes[at] != self.eol {
+                    at += 1;
+                }
+                if !self.text[close + 1..at].trim().is_empty() {
+                    return Split::Broken;
+                }
+                // Only quoted text can hold a line end or a doubled quote.
+                let line_end = self.text[open..close].contains("\r\n");
+                self.push(base, open, close, doubled || line_end);
             } else {
-                in_quotes = false;
-                closed = true;
+                self.push(base, from, at, false);
             }
-        } else if c == '"' && field.trim().is_empty() && !closed {
-            in_quotes = true;
-            field.clear();
-        } else if c == delim {
-            fields.push(field.trim().to_string());
-            field.clear();
-            closed = false;
-        } else {
-            if closed && !c.is_whitespace() {
-                return None;
+            if at >= limit || bytes[at] == self.eol {
+                return Split::Closed { end: at };
             }
-            field.push(c);
+            at += 1;
         }
     }
-    if in_quotes {
-        return None;
+
+    /// Store the cell `text[from..to]`, trimmed. `rewrite` when its value is
+    /// not what the file spells: `""` is one quote and CRLF one line break.
+    fn push(&mut self, base: usize, from: usize, to: usize, rewrite: bool) {
+        let raw = &self.text[from..to];
+        let value = raw.trim();
+        if rewrite {
+            let value = value.replace("\"\"", "\"").replace("\r\n", "\n");
+            self.cells.push(Span {
+                start: self.rewritten.len() as u32,
+                len: REWRITTEN,
+            });
+            self.rewritten.push(value.trim().to_string());
+            return;
+        }
+        let start = from + (raw.len() - raw.trim_start().len());
+        self.cells.push(Span {
+            start: (start - base) as u32,
+            len: value.len() as u32,
+        });
     }
-    fields.push(field.trim().to_string());
-    Some(fields)
+}
+
+/// What a cell looks like, to tell a record from the text of a comment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Form {
+    Missing,
+    Number,
+    /// A date or a time of day: starts with a digit, has two separators.
+    Stamp,
+    Text,
+}
+
+impl Form {
+    fn of(field: &str) -> Self {
+        let field = field.trim().trim_matches('"');
+        if is_missing_marker(field) {
+            return Self::Missing;
+        }
+        if parse_number(field, false).is_some() || parse_number(field, true).is_some() {
+            return Self::Number;
+        }
+        let separators = field.matches([':', '/', '.', '-']).count();
+        if field.starts_with(|c: char| c.is_ascii_digit()) && separators >= 2 {
+            Self::Stamp
+        } else {
+            Self::Text
+        }
+    }
+}
+
+/// Whether a line inside a quoted value could be a record of the same table.
+/// `forms` are the cells before the quote and `fields` those of the line;
+/// `whole` says that the line has all the fields of a record. In doubt the
+/// answer is yes: one row is then skipped with a note, instead of several
+/// being lost inside a comment.
+fn could_be_record(forms: &[Form], fields: &[Form], whole: bool) -> bool {
+    let mut pairs = forms.iter().zip(fields);
+    if pairs.clone().any(|p| p == (&Form::Stamp, &Form::Stamp)) {
+        return true;
+    }
+    let alike = pairs.all(|(own, other)| {
+        own == other || matches!(own, Form::Missing | Form::Text) || *other == Form::Missing
+    });
+    let numbers = forms
+        .iter()
+        .zip(fields)
+        .any(|p| p == (&Form::Number, &Form::Number));
+    alike && fields.len() >= forms.len() && (whole || numbers)
 }
 
 /// Comma if more cells look like `12,5` than `12.5`; with a tie, comma only
 /// when the delimiter is a semicolon (a comma cannot be both).
-fn sniff_decimal(rows: &[Vec<String>], delimiter: Delimiter) -> Decimal {
+fn sniff_decimal(grid: &Grid) -> Decimal {
     let (mut commas, mut dots) = (0usize, 0usize);
-    for cell in rows.iter().take(64).flatten() {
-        let b = cell.as_bytes();
+    let width = grid.headers.len();
+    let cells = (0..grid.height().min(64)).flat_map(|r| (0..width).map(move |c| (r, c)));
+    for (row, column) in cells {
+        let b = grid.cell(row, column).as_bytes();
         for i in 1..b.len().saturating_sub(1) {
             if b[i - 1].is_ascii_digit() && b[i + 1].is_ascii_digit() {
                 match b[i] {
@@ -594,7 +1011,7 @@ fn sniff_decimal(rows: &[Vec<String>], delimiter: Delimiter) -> Decimal {
             }
         }
     }
-    if commas > dots || (commas == dots && commas > 0 && delimiter == Delimiter::Semicolon) {
+    if commas > dots || (commas == dots && commas > 0 && grid.delimiter == Delimiter::Semicolon) {
         Decimal::Comma
     } else {
         Decimal::Dot
@@ -621,6 +1038,9 @@ fn sniff_decimal(rows: &[Vec<String>], delimiter: Delimiter) -> Decimal {
 /// assert_eq!(parse_number("NA", false), None);
 /// ```
 pub fn parse_number(s: &str, comma_decimal: bool) -> Option<f64> {
+    if let Some(v) = parse_plain(s, comma_decimal) {
+        return Some(v);
+    }
     let t = s.trim_matches(|c: char| c.is_whitespace() || c == '\u{00A0}' || c == '\u{202F}');
     let (negative, body) = match t.strip_prefix('-') {
         Some(rest) => (true, rest),
@@ -667,6 +1087,34 @@ pub fn parse_number(s: &str, comma_decimal: bool) -> Option<f64> {
     text.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+/// A number of only digits, one decimal mark and a sign, which nearly every
+/// cell of an export is. `None` means "not that simple", not "no number".
+fn parse_plain(s: &str, comma_decimal: bool) -> Option<f64> {
+    let mark = if comma_decimal { b',' } else { b'.' };
+    let mut buffer = [0u8; 32];
+    let text = buffer.get_mut(..s.len())?;
+    let mut marks = 0;
+    let mut digits = 0;
+    for (i, (to, b)) in text.iter_mut().zip(s.bytes()).enumerate() {
+        *to = match b {
+            b'0'..=b'9' => {
+                digits += 1;
+                b
+            }
+            b'-' | b'+' if i == 0 => b,
+            _ if b == mark && marks == 0 => {
+                marks = 1;
+                b'.'
+            }
+            _ => return None,
+        };
+    }
+    if digits == 0 {
+        return None;
+    }
+    std::str::from_utf8(text).ok()?.parse().ok()
+}
+
 /// Digits of an integer part, with thousands separators removed only when
 /// they form proper groups of three (`1,234,567`). `None` if malformed.
 fn group_digits(int_part: &str, thousands: char) -> Option<String> {
@@ -696,6 +1144,9 @@ fn group_digits(int_part: &str, thousands: char) -> Option<String> {
 /// Cells that mean "no value" rather than "a value that is wrong".
 pub(crate) fn is_missing_marker(s: &str) -> bool {
     let t = s.trim();
+    if t.starts_with(|c: char| c.is_ascii_digit()) {
+        return false;
+    }
     t.is_empty()
         || [
             "na", "n/a", "#n/a", "nan", "null", "none", "-", "--", "---", "#value!",
@@ -737,6 +1188,197 @@ mod tests {
         }
         assert_eq!(parse_number("1.5", true), None);
         assert_eq!(parse_number("1e999", false), None);
+    }
+
+    fn split_record(line: &str, delimiter: char) -> Option<Vec<String>> {
+        let mut parser = Parser {
+            text: line,
+            eol: b'\n',
+            delimiter: delimiter as u8,
+            cells: Vec::new(),
+            rewritten: Vec::new(),
+            records: Vec::new(),
+            joined: Vec::new(),
+        };
+        let whole = Line {
+            start: 0,
+            end: line.len(),
+            number: 1,
+        };
+        let split = parser.fields(whole, line.len());
+        let text = |&s: &Span| span_text(line, &parser.rewritten, 0, s).to_string();
+        matches!(split, Split::Closed { .. }).then(|| parser.cells.iter().map(text).collect())
+    }
+
+    #[test]
+    fn a_cell_costs_eight_bytes() {
+        assert_eq!(std::mem::size_of::<Span>(), 8);
+    }
+
+    #[test]
+    fn quoted_values_may_contain_line_breaks() {
+        let data = raw("time,v,comment\r\n0,1,ok\r\n1,2,\"operator:\r\nvalve \"\"stuck\"\"\r\n\r\nreset, 5 min\"\r\n2,3,ok\r\n").unwrap();
+        assert_eq!(data.rows.len(), 3);
+        assert_eq!(
+            data.rows[1][2],
+            "operator:\nvalve \"stuck\"\n\nreset, 5 min"
+        );
+        assert_eq!(
+            data.row_lines,
+            [2, 3, 7],
+            "physical lines are still counted"
+        );
+        assert_eq!(data.notes.len(), 1, "{:?}", data.notes);
+        assert!(data.notes[0].contains("first at line 3"));
+        // The header names a unit on its second line.
+        let data = raw("time,\"Flow\n(m3/h)\"\n0,1\n1,2\n").unwrap();
+        assert_eq!(data.headers, ["time", "Flow (m3/h)"]);
+        assert_eq!((data.rows.len(), data.notes.len()), (2, 0));
+        // Bare CR line ends, and a last record without one.
+        let data = raw("time;c\r0;\"a\rb\"\r1;\"c\rd\"").unwrap();
+        assert_eq!(data.rows, [["0", "a\rb"], ["1", "c\rd"]]);
+    }
+
+    #[test]
+    fn a_stray_quote_costs_one_row_not_the_rest_of_the_file() {
+        let row = |i: usize, c: &str| format!("2024-03-05 08:{i:02}:00,{i},{c}\n");
+        // Quotes that never close, close into other text, or close on another
+        // stray quote (ditto marks) further down.
+        for (bad, later) in [("\"open", "ok"), ("\"open", "\"ok\""), ("\"", "\"")] {
+            let mut text = String::from("time,v,comment\n");
+            for i in 0..60 {
+                text += &row(i, if i == 7 || i == 9 { bad } else { "ok" });
+            }
+            text = text.replacen(&row(30, "ok"), &row(30, later), 1);
+            let data = raw(&text).unwrap();
+            let kept = 58 - usize::from(later == "\"");
+            assert_eq!(data.rows.len(), kept, "{bad} then {later}");
+            assert!(data.notes[0].contains("line 9: skipped, a quoted value is not closed"));
+        }
+        // Closed, but the result does not fit the table.
+        let data = raw("a,b,c\n1,2,3\nx,\"y\nz,w\",q,r,s\n4,5,6\n").unwrap();
+        assert_eq!(data.rows[0], ["1", "2", "3"]);
+        assert_eq!(data.rows.last().unwrap(), &["4", "5", "6"]);
+        assert!(
+            data.notes[0].contains("line 3: skipped"),
+            "{:?}",
+            data.notes
+        );
+    }
+
+    /// Put stray quotes into tables of every layout. A row without one must
+    /// come out as it went in, wherever the quotes happen to close.
+    #[test]
+    fn stray_quotes_never_hide_an_intact_row() {
+        let mut state = 0xA076_1D64_78BD_642Fu64;
+        let mut below = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let headers = [
+            "time,v,comment",
+            "tag,time_s,v,comment",
+            "time_s,v,comment",
+            "tag,comment,v",
+            "tag,state,comment",
+        ];
+        for round in 0..6000 {
+            let layout = round % headers.len();
+            let mut text = format!("{}\n", headers[layout]);
+            let mut intact = Vec::new();
+            for i in 0..24 {
+                // The row number makes every row different from the others.
+                let tag = ["A", "TI-101.PV", "FT-2"][below(3)];
+                let v = [format!("{i}.5"), "NA".into(), String::new()][below(6) / 2 % 3].clone();
+                let note = [format!("ok {i}"), format!("see {i}")][below(2)].clone();
+                let mut row = match layout {
+                    0 => vec![format!("2024-03-05 08:{i:02}:00"), v, note],
+                    1 => vec![tag.into(), i.to_string(), v, note],
+                    2 => vec![i.to_string(), v, note],
+                    3 => vec![tag.into(), note, v],
+                    _ => vec![tag.into(), "RUN".into(), note],
+                };
+                if below(8) == 0 {
+                    let k = below(row.len());
+                    row[k] = [format!("\"{}", row[k]), "\"".into()][below(2)].clone();
+                } else {
+                    intact.push(row.clone());
+                }
+                text += &row.join(",");
+                text.push('\n');
+            }
+            let data = raw(&text).unwrap();
+            for row in &intact {
+                assert!(
+                    data.rows.contains(row),
+                    "round {round}: {row:?} lost from\n{text}\n{:?}",
+                    data.notes
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn comments_are_told_from_records() {
+        for (text, rows) in [
+            // Tag first, as in the long layout of many historians.
+            ("tag,t,v,c\nA,0,1,\"\nB,1,2,ok\nC,2,3,\"\nD,3,4,ok\n", 2),
+            ("tag,t,v,c\nA,0,1,\"leak\nat flange 3\"\nB,1,2,ok\n", 2),
+            // A comment may hold delimiters and numbers of its own.
+            ("t,v,c\n0,1,\"set to 5, then 6,\nback to 5\"\n1,2,ok\n", 2),
+            ("time,v,c\n2024-03-05 08:00:00,1,\"seen, twice, 3\n5 min later\"\n2024-03-05 08:01:00,2,ok\n", 2),
+            // The quoted value comes first.
+            ("c,v\n\"two\nlines\",1\nok,2\n", 2),
+        ] {
+            let data = raw(text).unwrap();
+            assert_eq!(data.rows.len(), rows, "{text}{:?}", data.rows);
+        }
+    }
+
+    #[test]
+    fn plain_and_general_number_readers_agree() {
+        for text in [
+            "0",
+            "-0",
+            "007",
+            "12.5",
+            "-12.5",
+            "+3",
+            ".5",
+            "5.",
+            "-.5",
+            "1234567890123456789012",
+            "0.1234567890123456789012345678",
+            "9007199254740993",
+            "",
+            "-",
+            "+",
+            ".",
+            "-.",
+            "1..2",
+            "1-2",
+            "1,234",
+            "1,5",
+            "12345678901234567890123456789012345",
+        ] {
+            let plain = parse_plain(text, false);
+            let expected: Option<f64> = text.parse().ok();
+            if plain.is_some() {
+                assert_eq!(plain, expected, "{text}");
+            }
+            let comma = text.replace('.', ",");
+            assert_eq!(
+                plain,
+                parse_plain(&comma, true).filter(|_| !text.contains(',')),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            parse_number("-0", false).map(f64::to_bits),
+            Some((-0.0f64).to_bits())
+        );
     }
 
     #[test]
