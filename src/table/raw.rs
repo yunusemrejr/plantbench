@@ -760,8 +760,10 @@ impl Parser<'_> {
             let (cell, spare) = (self.cells.len(), self.rewritten.len());
             let mut split = self.fields(line, line.end);
             if matches!(split, Split::Open) {
+                // The cells read so far stand before the open quote.
+                let before = self.cells.len() - cell;
                 self.undo(cell, spare);
-                split = self.join(line);
+                split = self.join(line, before);
                 if let Split::Closed { end } = split {
                     taken = end;
                 }
@@ -796,10 +798,11 @@ impl Parser<'_> {
     /// Read a record whose quoted value runs past the end of `line`.
     ///
     /// A stray quote looks the same at first, and joining on it would hide
-    /// rows. So the lines are joined only if the quote closes, no line in
-    /// between starts the way this record does, and the result has as many
-    /// fields as a neighbour. Otherwise `line` alone is reported as damaged.
-    fn join(&mut self, line: Line) -> Split {
+    /// rows. So the lines are joined only if the quote closes, no line it runs
+    /// over could be a record of its own, and the result has as many fields as
+    /// a neighbour. Otherwise `line` alone is reported as damaged. `before` is
+    /// the number of cells in front of the open quote.
+    fn join(&mut self, line: Line, before: usize) -> Split {
         let mut following = Lines {
             text: self.text,
             eol: self.eol,
@@ -819,8 +822,10 @@ impl Parser<'_> {
             return Split::Open;
         };
         let count = self.cells.len() - cell;
-        let first = span_text(self.text, &self.rewritten, line.start, self.cells[cell]);
-        let own_shape = shape(first);
+        let forms: Vec<Form> = self.cells[cell..cell + before]
+            .iter()
+            .map(|&s| Form::of(span_text(self.text, &self.rewritten, line.start, s)))
+            .collect();
 
         let mut next = None;
         for l in (Lines {
@@ -837,16 +842,19 @@ impl Parser<'_> {
                 next = Some(l);
                 break;
             }
-            let start = text
+            let fields: Vec<Form> = text
                 .split(char::from(self.delimiter))
-                .next()
-                .unwrap_or(text);
-            if own_shape.contains('0') && shape(start.trim().trim_matches('"')) == own_shape {
+                .map(Form::of)
+                .collect();
+            // With the quote in the first cell, the line that closes it holds
+            // all the other cells and has to look complete.
+            let whole = fields.len() >= count && !(before == 0 && l.end >= end);
+            if could_be_record(&forms, &fields, whole) {
                 return Split::Open;
             }
         }
-        let before = self.records.iter().rev().find_map(|r| r.count);
-        let after = next.and_then(|l| {
+        let previous = self.records.iter().rev().find_map(|r| r.count);
+        let following = next.and_then(|l| {
             let (cells, spare) = (self.cells.len(), self.rewritten.len());
             let split = self.fields(l, l.end);
             let count = (self.cells.len() - cells) as u32;
@@ -854,7 +862,7 @@ impl Parser<'_> {
             matches!(split, Split::Closed { .. }).then_some(count)
         });
         let fits = |n: Option<u32>| n == Some(count as u32);
-        if (before.is_some() || after.is_some()) && !fits(before) && !fits(after) {
+        if (previous.is_some() || following.is_some()) && !fits(previous) && !fits(following) {
             return Split::Open;
         }
         self.joined.push(line.number);
@@ -937,21 +945,52 @@ impl Parser<'_> {
     }
 }
 
-/// The form of a field with its content removed: `2024-03-05 08:00` and
-/// `2024-3-5 18:30` are both `0-0-0 0:0`.
-fn shape(field: &str) -> String {
-    let mut out = String::new();
-    for c in field.chars() {
-        let c = match c {
-            c if c.is_ascii_digit() => '0',
-            c if c.is_alphabetic() => 'a',
-            c => c,
-        };
-        if !(matches!(c, '0' | 'a') && out.ends_with(c)) {
-            out.push(c);
+/// What a cell looks like, to tell a record from the text of a comment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Form {
+    Missing,
+    Number,
+    /// A date or a time of day: starts with a digit, has two separators.
+    Stamp,
+    Text,
+}
+
+impl Form {
+    fn of(field: &str) -> Self {
+        let field = field.trim().trim_matches('"');
+        if is_missing_marker(field) {
+            return Self::Missing;
+        }
+        if parse_number(field, false).is_some() || parse_number(field, true).is_some() {
+            return Self::Number;
+        }
+        let separators = field.matches([':', '/', '.', '-']).count();
+        if field.starts_with(|c: char| c.is_ascii_digit()) && separators >= 2 {
+            Self::Stamp
+        } else {
+            Self::Text
         }
     }
-    out
+}
+
+/// Whether a line inside a quoted value could be a record of the same table.
+/// `forms` are the cells before the quote and `fields` those of the line;
+/// `whole` says that the line has all the fields of a record. In doubt the
+/// answer is yes: one row is then skipped with a note, instead of several
+/// being lost inside a comment.
+fn could_be_record(forms: &[Form], fields: &[Form], whole: bool) -> bool {
+    let mut pairs = forms.iter().zip(fields);
+    if pairs.clone().any(|p| p == (&Form::Stamp, &Form::Stamp)) {
+        return true;
+    }
+    let alike = pairs.all(|(own, other)| {
+        own == other || matches!(own, Form::Missing | Form::Text) || *other == Form::Missing
+    });
+    let numbers = forms
+        .iter()
+        .zip(fields)
+        .any(|p| p == (&Form::Number, &Form::Number));
+    alike && fields.len() >= forms.len() && (whole || numbers)
 }
 
 /// Comma if more cells look like `12,5` than `12.5`; with a tie, comma only
@@ -1225,6 +1264,77 @@ mod tests {
             "{:?}",
             data.notes
         );
+    }
+
+    /// Put stray quotes into tables of every layout. A row without one must
+    /// come out as it went in, wherever the quotes happen to close.
+    #[test]
+    fn stray_quotes_never_hide_an_intact_row() {
+        let mut state = 0xA076_1D64_78BD_642Fu64;
+        let mut below = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let headers = [
+            "time,v,comment",
+            "tag,time_s,v,comment",
+            "time_s,v,comment",
+            "tag,comment,v",
+            "tag,state,comment",
+        ];
+        for round in 0..6000 {
+            let layout = round % headers.len();
+            let mut text = format!("{}\n", headers[layout]);
+            let mut intact = Vec::new();
+            for i in 0..24 {
+                // The row number makes every row different from the others.
+                let tag = ["A", "TI-101.PV", "FT-2"][below(3)];
+                let v = [format!("{i}.5"), "NA".into(), String::new()][below(6) / 2 % 3].clone();
+                let note = [format!("ok {i}"), format!("see {i}")][below(2)].clone();
+                let mut row = match layout {
+                    0 => vec![format!("2024-03-05 08:{i:02}:00"), v, note],
+                    1 => vec![tag.into(), i.to_string(), v, note],
+                    2 => vec![i.to_string(), v, note],
+                    3 => vec![tag.into(), note, v],
+                    _ => vec![tag.into(), "RUN".into(), note],
+                };
+                if below(8) == 0 {
+                    let k = below(row.len());
+                    row[k] = [format!("\"{}", row[k]), "\"".into()][below(2)].clone();
+                } else {
+                    intact.push(row.clone());
+                }
+                text += &row.join(",");
+                text.push('\n');
+            }
+            let data = raw(&text).unwrap();
+            for row in &intact {
+                assert!(
+                    data.rows.contains(row),
+                    "round {round}: {row:?} lost from\n{text}\n{:?}",
+                    data.notes
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn comments_are_told_from_records() {
+        for (text, rows) in [
+            // Tag first, as in the long layout of many historians.
+            ("tag,t,v,c\nA,0,1,\"\nB,1,2,ok\nC,2,3,\"\nD,3,4,ok\n", 2),
+            ("tag,t,v,c\nA,0,1,\"leak\nat flange 3\"\nB,1,2,ok\n", 2),
+            // A comment may hold delimiters and numbers of its own.
+            ("t,v,c\n0,1,\"set to 5, then 6,\nback to 5\"\n1,2,ok\n", 2),
+            ("time,v,c\n2024-03-05 08:00:00,1,\"seen, twice, 3\n5 min later\"\n2024-03-05 08:01:00,2,ok\n", 2),
+            // The quoted value comes first.
+            ("c,v\n\"two\nlines\",1\nok,2\n", 2),
+        ] {
+            let data = raw(text).unwrap();
+            assert_eq!(data.rows.len(), rows, "{text}{:?}", data.rows);
+        }
     }
 
     #[test]

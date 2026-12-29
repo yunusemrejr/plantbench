@@ -45,9 +45,10 @@ for note in &table.notes {
   operator comment of several lines stays one cell of one row, and a header
   such as `"Flow<line break>(m3/h)"` reads as `Flow (m3/h)`. A stray quote
   must not hide rows, so lines are joined only if the quote closes within 64
-  lines, none of them starts like the record itself (with a timestamp of the
-  same form, for example) and the result has as many fields as its
-  neighbours. Otherwise that one line is skipped and noted.
+  lines, none of them could be a record of its own, and the result has as many
+  fields as its neighbours. A line could be a record when it has a timestamp or
+  numbers in the same places, or all the fields of one. Otherwise only the line
+  with the quote is skipped and noted.
 * Rows with too few or too many fields are padded or cut and noted; blank
   lines and lines of only delimiters are ignored. `row_lines[i]` is the line
   of file that row `i` came from.
