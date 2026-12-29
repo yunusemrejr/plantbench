@@ -99,7 +99,7 @@ fn forced_options_override_detection() {
 #[test]
 fn every_timestamp_form() {
     let day = |d: u32| at(&format!("2024-03-{d:02} 08:00:00"));
-    let cases: [(&str, Vec<f64>); 11] = [
+    let cases: [(&str, Vec<f64>); 17] = [
         ("ts_iso.csv", vec![T0, T0 + 10.0, T0 + 20.5]),
         ("ts_dotted.csv", vec![T0, T0 + 10.0, T0 + 20.0]),
         ("ts_dmy.csv", vec![day(25), day(26), day(27)]),
@@ -115,6 +115,12 @@ fn every_timestamp_form() {
         ),
         ("ts_unix_s.csv", vec![T0, T0 + 10.0, T0 + 20.0]),
         ("ts_unix_ms.csv", vec![T0, T0 + 10.0, T0 + 20.0]),
+        ("ts_unix_us.csv", vec![T0, T0 + 10.0, T0 + 20.0]),
+        ("ts_unix_ns.csv", vec![T0, T0 + 10.0, T0 + 20.0]),
+        ("ts_filetime.csv", vec![T0, T0 + 10.0, T0 + 20.0]),
+        ("ts_pi.csv", vec![T0, T0 + 10.0, T0 + 20.0]),
+        ("ts_month_de.csv", vec![T0, T0 + 10.0, T0 + 20.0]),
+        ("ts_compact.csv", vec![T0, T0 + 10.0, T0 + 20.0]),
         ("ts_excel.csv", vec![T0, T0 + 60.0, T0 + 120.0]),
         ("ts_elapsed.csv", vec![0.0, 10.0, 20.0]),
         (
